@@ -237,37 +237,83 @@ def _band_rms(x, lo, hi):
     return rms(np.fft.irfft(spec, len(x)))
 
 
-def test_masker_plays_noise_of_the_rooms_colour_at_the_set_level():
+def _db(x):
+    return 20 * np.log10(rms(x) + 1e-20)
+
+
+def test_masker_learns_the_room_then_plays_its_colour_at_the_set_level():
     x = _room(12.0)
-    y = _mask(Masker(FS, level_db=20.0, tilt_db=0.0), x)
-    tail = slice(6 * FS, len(y))
-    assert abs(20 * np.log10(rms(y[tail]) / rms(x[tail])) - 20.0) < 2.0
+    masker = Masker(FS, level_db=20.0, tilt_db=0.0, learn=4.0)
+    y = _mask(masker, x)
+    assert rms(y[: 3 * FS]) == 0.0  # silent while it listens
+    assert masker.new_reference and not masker.learning
+    tail = slice(7 * FS, len(y))
+    assert abs(_db(y[tail]) - _db(x[tail]) - 20.0) < 2.0
     # the noise sits where the room's sound is, not everywhere
     assert _band_rms(y[tail], 300, 1200) > 3 * _band_rms(y[tail], 2500, 8000)
 
-
-def test_masker_follows_the_room_down_and_respects_its_ceiling():
-    x = np.concatenate([_room(8.0, 1e-3), _room(10.0, 1e-4, seed=6)])
-    y = _mask(Masker(FS, level_db=20.0, release=3.0), x)
-    loud, quiet = y[5 * FS : 8 * FS], y[15 * FS : 18 * FS]
-    assert 15 < 20 * np.log10(rms(loud) / rms(quiet)) < 25
-
-    # by default it stays steady through quiet moments instead
-    y = _mask(Masker(FS, level_db=20.0), x)
-    assert 20 * np.log10(rms(y[5 * FS : 8 * FS]) / rms(y[15 * FS : 18 * FS])) < 4
-
-    y = _mask(Masker(FS, level_db=40.0, ceiling_db=-30.0), _room(8.0, 1e-2))
-    assert 20 * np.log10(rms(y[4 * FS :])) < -29.0
+    # a stored reference is used straight away, with no listening first
+    again = Masker(FS, level_db=20.0, tilt_db=0.0, reference=masker.reference)
+    y2 = _mask(again, _room(4.0, 1e-5))
+    assert abs(_db(y2[2 * FS :]) - _db(x) - 20.0) < 2.0
 
 
-def test_masker_ignores_the_wearers_voice_and_can_be_switched_off():
-    x = _room(14.0)
-    x[8 * FS : 10 * FS] += synth_speech(FS, 2.0)[: 2 * FS] * 30  # talking: far louder than the room
-    y = _mask(Masker(FS, level_db=20.0), x)
-    before, after = rms(y[6 * FS : 8 * FS]), rms(y[10 * FS : 12 * FS])
-    assert abs(20 * np.log10(after / before)) < 2.0
+def test_masker_stays_steady_whatever_the_microphone_hears():
+    """A headset microphone hears the headphones.  The noise must not follow it."""
+    masker = Masker(FS, level_db=40.0, ceiling_db=-6.0, learn=3.0)
+    room, block = _room(16.0), 480
+    leak = 10 ** (-28 / 20)  # headphone to microphone, as measured on a real headset
+    y_prev, out = np.zeros(block), []
+    for i in range(0, len(room) - block + 1, block):
+        y_prev = masker.process(room[i : i + block] + leak * y_prev)
+        out.append(y_prev)
+    y = np.concatenate(out)
+    early, late = _db(y[5 * FS : 7 * FS]), _db(y[14 * FS : 16 * FS])
+    assert abs(early - (_db(room) + 40.0)) < 2.0
+    assert abs(late - early) < 0.5
 
-    masker = Masker(FS)
+    # ... and a quieter or louder room does not move it either
+    x = np.concatenate([_room(8.0, 1e-3), _room(6.0, 1e-4, seed=6), _room(6.0, 1e-2, seed=7)])
+    y = _mask(Masker(FS, level_db=20.0, learn=3.0), x)
+    levels = [_db(y[a * FS : b * FS]) for a, b in ((5, 8), (11, 14), (17, 20))]
+    assert max(levels) - min(levels) < 0.5
+
+
+def test_masker_measures_again_on_request_and_respects_its_ceiling():
+    masker = Masker(FS, level_db=20.0, learn=3.0)
+    y1 = _mask(masker, _room(8.0, 1e-3))
+    masker.relearn()
+    y2 = _mask(masker, _room(10.0, 4e-3, seed=6))
+    assert rms(y2[int(2.5 * FS) : 4 * FS]) < 1e-5  # quiet while it listens again
+    assert abs(_db(y2[8 * FS :]) - _db(y1[5 * FS :]) - 12.0) < 2.0
+
+    y = _mask(Masker(FS, level_db=40.0, ceiling_db=-30.0, learn=2.0), _room(8.0, 1e-2))
+    assert _db(y[5 * FS :]) < -29.0
+
+
+def test_masker_reference_is_not_spoiled_by_talking_and_it_can_be_switched_off():
+    quiet = _room(12.0)
+    talk = quiet.copy()
+    talk[2 * FS : 3 * FS] += synth_speech(FS, 1.0)[:FS] * 30  # a word during the measurement
+    a = _mask(Masker(FS, level_db=20.0, learn=5.0), quiet)
+    b = _mask(Masker(FS, level_db=20.0, learn=5.0), talk)
+    assert abs(_db(a[8 * FS :]) - _db(b[8 * FS :])) < 1.5
+
+    masker = Masker(FS, learn=2.0)
     _mask(masker, _room(4.0))
     masker.enabled = False
     assert rms(_mask(masker, _room(5.0))[4 * FS :]) < 1e-6
+
+
+def test_masker_follow_mode_tracks_the_room_and_ignores_the_voice():
+    x = np.concatenate([_room(8.0, 1e-3), _room(10.0, 1e-4, seed=6)])
+    y = _mask(Masker(FS, level_db=20.0, follow=True, release=3.0, learn=2.0), x)
+    assert 15 < _db(y[5 * FS : 8 * FS]) - _db(y[15 * FS : 18 * FS]) < 25
+
+    x = _room(14.0)
+    x[8 * FS : 10 * FS] += synth_speech(FS, 2.0)[: 2 * FS] * 30  # talking: far louder than the room
+    y = _mask(Masker(FS, level_db=20.0, follow=True, learn=2.0), x)
+    assert abs(_db(y[10 * FS : 12 * FS]) - _db(y[6 * FS : 8 * FS])) < 2.0
+
+    # following is refused the levels at which the microphone hears the headphones
+    assert Masker(FS, level_db=45.0, follow=True).max_level_db == Masker.FOLLOW_MAX_DB

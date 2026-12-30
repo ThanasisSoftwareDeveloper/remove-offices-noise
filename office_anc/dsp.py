@@ -645,32 +645,43 @@ class LatencyProbe:
 
 
 class Masker:
-    """Covers the room's sound with a noise of the same colour and loudness.
+    """Covers the room's sound with a steady noise of the same colour.
 
     Where cancelling cannot reach (everything above a few hundred Hz), the
-    music can still be made inaudible by hiding it: the microphone signal is
-    analysed in half-octave bands, and a noise with the same long-term
-    spectrum is played, `level_db` louder than the room is at the microphone.
-    It rises with the room within a second but sinks only slowly (`release`
-    seconds), so that it stays steady through the quiet moments of the music
-    instead of coming and going with it.  Timing does
-    not matter here, so it works at any latency.
+    music can still be made inaudible by hiding it.  The masker first listens
+    to the room in silence for `learn` seconds and keeps what it heard as its
+    reference: the room's spectrum in half-octave bands and its loudness.  It
+    then plays a noise with that spectrum, `level_db` louder than the room
+    was at the microphone, and holds it steady.
+
+    It deliberately does not keep listening while it plays: a headset
+    microphone hears the headphones too, so a masker that follows the
+    microphone ends up following itself, drifting louder and changing colour.
+    `relearn()` fades the noise out and measures the room again.
+
+    `follow=True` is the adaptive variant for low levels only (at most
+    FOLLOW_MAX_DB): it tracks the room's loudness, up within a second and
+    down over `release` seconds, ignoring the wearer's voice.
 
     Full sample rate, sample-in / sample-out like the other sessions.
     """
 
-    MAX_LEVEL_DB = 40.0  # more could start to feed on its own leak
+    MAX_LEVEL_DB = 50.0
+    FOLLOW_MAX_DB = 30.0  # above this the microphone hears the headphones
 
     def __init__(self, fs: float, *, level_db: float = 26.0, tilt_db: float = -3.0,
                  f_lo: float = 125.0, f_hi: float = 8000.0, n_fft: int = 2048,
-                 ceiling_db: float = -26.0, guard_db: float = 15.0, release: float = 60.0,
+                 ceiling_db: float = -20.0, learn: float = 8.0, reference=None,
+                 follow: bool = False, guard_db: float = 15.0, release: float = 60.0,
                  seed: int = 0):
         self.fs = float(fs)
         self.n = int(n_fft)
         self.hop = self.n // 2
-        self.level_db = float(level_db)  # noise out re. room at the microphone
+        self.level_db = float(level_db)  # noise out re. the room at the microphone
         self.tilt_db = float(tilt_db)  # dB per octave: negative = darker noise
         self.ceiling = 10 ** (ceiling_db / 10)  # highest output power
+        self.learn = max(float(learn), 0.5)
+        self.follow = bool(follow)
         self.guard = 10 ** (guard_db / 10) if guard_db > 0 else 0.0
         self.enabled = True
         self.voice = False
@@ -694,10 +705,16 @@ class Masker:
         self._dt = dt
         self._a_shape, self._a_up, self._a_down, self._a_fade = (
             1 - np.exp(-dt / tau) for tau in (8.0, 0.7, max(release, 0.1), 0.25))
-        self.shape = np.zeros(n_bands)  # long-term power of the room per band
-        self.env = 0.0  # short-term total power of the room
+
+        self.shape = None  # power of the room per band (the reference, or tracked)
+        self.env = 0.0  # total power of the room (the reference, or tracked)
+        self.mic_power = 0.0  # what the microphone hears right now, for the meter
         self.out_power = 0.0
-        self._warm = 0.0
+        self.learning = True
+        self.new_reference = False  # set when a measurement finishes; the caller may clear it
+        self._frames: list = []
+        self._learn_left = self.learn
+        self._settle = 0.0
         self._hold = 0.0
         self._held_for = 0.0
         self._fade = 0.0
@@ -706,29 +723,73 @@ class Masker:
         self._fifo = np.zeros(0)
         self._tail = np.zeros(self.hop)
 
-    # -- meters ---------------------------------------------------------------
+        if reference is not None:
+            shape, room_db = reference
+            shape = np.asarray(shape, dtype=float)
+            if shape.shape == (n_bands,) and np.all(shape >= 0) and shape.sum() > 0:
+                self.shape = shape * (10 ** (room_db / 10) / shape.sum())
+                self.env = float(self.shape.sum())
+                self.learning = False
+
+    # -- meters and reference -------------------------------------------------
 
     @property
-    def in_db(self) -> float:
+    def room_db(self) -> float:
         return 10 * np.log10(max(self.env, 1e-20))
+
+    @property
+    def mic_db(self) -> float:
+        return 10 * np.log10(max(self.mic_power, 1e-20))
 
     @property
     def out_db(self) -> float:
         return 10 * np.log10(max(self.out_power, 1e-20))
+
+    @property
+    def max_level_db(self) -> float:
+        return self.FOLLOW_MAX_DB if self.follow else self.MAX_LEVEL_DB
+
+    @property
+    def reference(self):
+        """(relative power per band, room level in dB), to store and reuse."""
+        if self.shape is None:
+            return None
+        total = float(self.shape.sum())
+        return [float(v) for v in self.shape / total], float(10 * np.log10(total))
+
+    def relearn(self) -> None:
+        """Fade the noise out, listen to the room again, fade back in."""
+        self._frames = []
+        self._learn_left = self.learn
+        self._settle = 1.5  # the fade-out and the sound card's delay
+        self.learning = True
 
     # -- analysis ---------------------------------------------------------------
 
     def _analyse(self, frame: np.ndarray) -> None:
         spec = np.fft.rfft(frame * self._win_in)[self._used]
         p = self._norm_in * np.bincount(self._band, weights=spec.real**2 + spec.imag**2,
-                                        minlength=len(self.shape))
+                                        minlength=len(self._bins))
         total = float(p.sum())
         dt = self._dt
-        if self._warm < 1.0:  # first second: plain average
-            self._warm += dt
-            a = dt / self._warm
-            self.shape += a * (p - self.shape)
-            self.env += a * (total - self.env)
+        self.mic_power += 0.2 * (total - self.mic_power)
+        if self.learning:
+            if self._settle > 0:
+                self._settle -= dt
+                return
+            self._frames.append(p)
+            self._learn_left -= dt
+            if self._learn_left <= 0:
+                # the median over time: a cough, a word or a key click during
+                # the measurement does not end up in the reference
+                self.shape = np.maximum(np.median(np.array(self._frames), axis=0), 1e-20)
+                self.env = float(self.shape.sum())
+                self._frames = []
+                self._hold = self._held_for = 0.0
+                self.learning = False
+                self.new_reference = True
+            return
+        if not self.follow:
             return
         # The wearer's own voice is far louder at the microphone than the room:
         # do not let it pull the noise up.  If the "voice" never ends it was
@@ -744,7 +805,7 @@ class Masker:
             self._held_for = 0.0
         self.voice = self._hold > 0
         if not self.voice:
-            self.shape += self._a_shape * (p - self.shape)
+            self.shape = self.shape + self._a_shape * (p - self.shape)
             # follow the loudness in dB, so that a big drop is followed as
             # quickly as a small one
             step = np.log(max(total, 1e-20) / max(self.env, 1e-20))
@@ -754,15 +815,17 @@ class Masker:
 
     def _synth(self) -> np.ndarray:
         """The next `hop` samples of noise."""
-        shape_total = float(self.shape.sum())
-        target = self.env * 10 ** (min(self.level_db, self.MAX_LEVEL_DB) / 10)
-        target = min(target, self.ceiling)
-        self._fade += self._a_fade * ((1.0 if self.enabled and self._warm >= 1.0 else 0.0) - self._fade)
-        self.out_power = target * self._fade**2
-        if shape_total <= 0 or target <= 0 or self._fade < 1e-4:
+        shape = self.shape
+        playing = self.enabled and not self.learning and shape is not None
+        self._fade += self._a_fade * ((1.0 if playing else 0.0) - self._fade)
+        if shape is None or self._fade < 1e-4:
+            self.out_power = 0.0
             out, self._tail = self._tail, np.zeros(self.hop)
             return out
-        density = self.shape / self._bins * 10 ** (self.tilt_db * self._octaves / 10)
+        target = self.env * 10 ** (min(self.level_db, self.max_level_db) / 10)
+        target = min(target, self.ceiling)
+        self.out_power = target * self._fade**2
+        density = shape / self._bins * 10 ** (self.tilt_db * self._octaves / 10)
         per_bin = np.exp(np.interp(self._log_f, self._log_c, np.log(np.maximum(density, 1e-30))))
         per_bin *= target / float(per_bin.sum())  # the tilt changes the colour, not the level
         spec = np.zeros(self.n // 2 + 1, dtype=complex)

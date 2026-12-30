@@ -154,29 +154,42 @@ shared/exclusive mode needs a new one.
 python -m office_anc mask
 ```
 
-The microphone signal is analysed in half-octave bands from 125 Hz to 8 kHz.
-The headphones play a noise with the same long-term spectrum as the room,
-a set number of dB louder than the room is at the microphone. It follows the
-room up in under a second but sinks only slowly (`--release`, 60 seconds by
-default), so it stays steady through the quiet moments of the music. When the
-music stops for good, the noise fades to a whisper over a few minutes.
+The first time, it listens to the room for 8 seconds without playing anything
+and keeps what it heard: the music's spectrum in half-octave bands from 125 Hz
+to 8 kHz, and its level at the microphone. Then the headphones play a noise
+with that spectrum, a set number of dB louder than the room was, and hold it
+steady. The measurement is saved, so later starts play at once.
 
-- Timing does not matter here, so it runs through the Windows mixer: other
-  programs keep playing on the headset, and no calibration is needed.
-- Your own voice is ignored: sound that jumps 15 dB above the room does not
-  pull the noise up (`--guard-db`).
+- It does not keep listening while it plays. A headset microphone hears the
+  headphones too (on the LX-3000 mostly at 2–5 kHz), so a masker that follows
+  the microphone ends up following itself: it drifts louder and changes
+  colour. Press `m` (or start with `--relearn`) to measure the room again;
+  the noise fades out for about ten seconds while it listens.
+- Timing does not matter here, so it runs through the Windows mixer with
+  large buffers: other programs keep playing on the headset, and no
+  calibration is needed.
+- A word or a cough during the measurement does not spoil it (it takes the
+  median over time).
 - The noise never exceeds `--ceiling` (−20 dBFS by default).
+- Only one masker runs at a time: a second copy refuses to start, because
+  two would hear each other and keep getting louder.
 
 | Key | What it does |
 |---|---|
 | space | on/off, to compare |
 | `+` / `-` | noise level, 1 dB a step |
 | `[` / `]` | darker / brighter noise, 1 dB per octave a step |
+| `m` | measure the room again |
 | `s` | save level and colour |
 | `q` | quit |
 
-Without the keyboard: `mask --level 30 --tilt -4`. Raise the level until the
+Without the keyboard: `mask --level 38 --tilt -4`. Raise the level until the
 music is no longer recognisable, and no further.
+
+`mask --follow` is the adaptive variant: the noise follows the room's
+loudness, up within a second and down over `--release` seconds, and ignores
+your own voice. It is limited to +30 dB, because above that the microphone
+hears the headphones.
 
 ## If it does not cancel enough
 

@@ -67,6 +67,41 @@ def _apply_audio_args(cfg: Config, args: argparse.Namespace) -> Config:
     return new
 
 
+class _SingleInstance:
+    """Lets only one copy of a command run at a time on this computer."""
+
+    def __init__(self, name: str):
+        self.acquired = True
+        self._handle = self._file = None
+        if sys.platform == "win32":
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateMutexW.restype = ctypes.c_void_p
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            self._close = kernel32.CloseHandle
+            self._handle = kernel32.CreateMutexW(None, False, f"Local\\office_anc_{name}")
+            if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+                self.acquired = False
+        else:
+            import fcntl
+            import tempfile
+
+            self._file = open(Path(tempfile.gettempdir()) / f"office_anc_{name}.lock", "w")
+            try:
+                fcntl.flock(self._file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                self.acquired = False
+
+    def close(self) -> None:
+        if self._handle:
+            self._close(self._handle)
+            self._handle = None
+        if self._file:
+            self._file.close()
+            self._file = None
+
+
 def _save_fields(path: Path, **fields) -> None:
     """Update a few stored settings without saving this run's other options."""
     saved = Config.load(path)
@@ -320,32 +355,61 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_mask(args: argparse.Namespace) -> int:
-    """Hide the room's music under a noise of the same colour and loudness."""
+    """Hide the room's music under a steady noise of the same colour."""
+    # Two maskers would hear each other through the microphone and push each
+    # other up to the ceiling.
+    only = _SingleInstance("mask")
+    if not only.acquired:
+        only.close()
+        raise RuntimeError(
+            "The masker is already running in another window. Close that one first "
+            "(press q in it): two copies would hear each other and keep getting louder.")
+    try:
+        return _mask(args)
+    finally:
+        only.close()
+
+
+def _mask(args: argparse.Namespace) -> int:
     from .dsp import Masker
     from .engine import DuplexEngine
 
     cfg = Config.load(args.config)
     # Timing does not matter for masking, so it goes through the Windows mixer
-    # by default and other programs keep playing on the headset.
+    # by default (other programs keep playing on the headset), with large
+    # buffers so that a busy computer does not make the noise click.
     stream = replace(cfg, exclusive=bool(args.exclusive),
-                     block=cfg.decim * max(1, round(10e-3 * cfg.fs / cfg.decim)))
+                     latency=cfg.latency if args.exclusive else 0.2,
+                     block=cfg.decim * max(1, round(20e-3 * cfg.fs / cfg.decim)))
     if args.input_device is not None:
         stream.input_device = args.input_device
     if args.output_device is not None:
         stream.output_device = args.output_device
+    reference = None
+    if cfg.mask_shape and cfg.mask_room_db is not None and not args.relearn:
+        reference = (cfg.mask_shape, cfg.mask_room_db)
     masker = Masker(
         cfg.fs,
         level_db=cfg.mask_level_db if args.level is None else args.level,
         tilt_db=cfg.mask_tilt_db if args.tilt is None else args.tilt,
-        ceiling_db=args.ceiling, guard_db=args.guard_db, release=args.release)
+        ceiling_db=args.ceiling, learn=args.learn, reference=reference, follow=args.follow,
+        guard_db=args.guard_db, release=args.release)
     engine = DuplexEngine(stream, lambda x_d: 0.0 * x_d)
     engine.raw = masker.process
     live = sys.stdout.isatty()
 
     with engine:
         print(engine.describe())
-        print("\nKeys:  space = on/off (compare)   + / - = noise level\n"
-              "       [ / ] = darker / brighter   s = save   q = quit\n")
+        if masker.learning:
+            print(f"\nListening to the room for {masker.learn:.0f} seconds before playing anything, to learn\n"
+                  "how the music sounds. Keep the headset on and stay quiet.")
+        else:
+            print("\nUsing the room measurement saved earlier (m or --relearn measures again).")
+        if masker.follow and masker.level_db > masker.max_level_db:
+            print(f"Following the room is limited to +{masker.max_level_db:.0f} dB: above that the "
+                  "microphone hears the headphones.")
+        print("\nKeys:  space = on/off (compare)   + / - = noise level   [ / ] = darker / brighter\n"
+              "       m = measure the room again   s = save   q = quit\n")
         t_status = 0.0
         t_end = time.time() + args.seconds if args.seconds else None
         try:
@@ -358,21 +422,32 @@ def cmd_mask(args: argparse.Namespace) -> int:
                     if key == " ":
                         masker.enabled = not masker.enabled
                     elif key in "+=":
-                        masker.level_db = min(Masker.MAX_LEVEL_DB, masker.level_db + 1)
+                        masker.level_db = min(masker.max_level_db, masker.level_db + 1)
                     elif key in "-_":
                         masker.level_db = max(0.0, masker.level_db - 1)
                     elif key == "]":
                         masker.tilt_db = min(6.0, masker.tilt_db + 1)
                     elif key == "[":
                         masker.tilt_db = max(-12.0, masker.tilt_db - 1)
+                    elif key in "mM":
+                        masker.relearn()
                     elif key in "sS":
                         _save_fields(args.config, mask_level_db=masker.level_db,
                                      mask_tilt_db=masker.tilt_db)
+                if masker.new_reference:
+                    masker.new_reference = False
+                    shape, room_db = masker.reference
+                    _save_fields(args.config, mask_shape=shape, mask_room_db=room_db)
+                    print(f"{chr(10) if live else ''}Room measured at {room_db:.1f} dBFS and saved.")
                 if time.time() - t_status > (0.25 if live else 2.0):
                     t_status = time.time()
-                    state = "VOICE" if masker.voice else ("ON " if masker.enabled else "OFF")
-                    print(f"{chr(13) if live else ''}[{state}] room {masker.in_db:6.1f} dB"
-                          f" | noise {masker.out_db:6.1f} dB | level {masker.level_db:+.0f} dB"
+                    state = ("LISTEN" if masker.learning else "VOICE" if masker.voice
+                             else "ON " if masker.enabled else "OFF")
+                    heard = (f"mic {masker.mic_db:6.1f} dB" if masker.learning
+                             else f"room {masker.room_db:6.1f} dB")
+                    print(f"{chr(13) if live else ''}[{state}] {heard}"
+                          f" | noise {masker.out_db:6.1f} dB"
+                          f" | level {min(masker.level_db, masker.max_level_db):+.0f} dB"
                           f" | colour {masker.tilt_db:+.0f} dB/oct"
                           f" | CPU {100 * engine.load:3.0f}% | drop-outs {engine.xruns}   ",
                           end="" if live else "\n", flush=True)
@@ -442,7 +517,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="if an ear calibration is impossible: loop = leak x RATIO (e.g. 10)")
     p.set_defaults(func=cmd_run)
 
-    p = sub.add_parser("mask", help="hide the music under a noise of the same colour")
+    p = sub.add_parser("mask", help="hide the music under a steady noise of the same colour")
     p.add_argument("--in", dest="input_device", help="microphone (number or part of its name)")
     p.add_argument("--out", dest="output_device", help="headphones (number or part of their name)")
     p.add_argument("--level", type=float,
@@ -452,10 +527,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ceiling", type=float, default=-20.0,
                    help="the noise never gets louder than this many dBFS (default -20)")
     p.add_argument("--guard-db", type=float, default=15.0,
-                   help="ignore sound that jumps up by this many dB, such as your own voice (0 = off)")
+                   help="with --follow: ignore sound that jumps up by this many dB, such as your voice")
+    p.add_argument("--relearn", action="store_true",
+                   help="measure the room again at start instead of using the saved measurement")
+    p.add_argument("--learn", type=float, default=8.0, metavar="SECONDS",
+                   help="how long to listen to the room when measuring it (default 8)")
+    p.add_argument("--follow", action="store_true",
+                   help="follow the room's loudness instead of holding the noise steady "
+                        "(only up to +30 dB: above that the microphone hears the headphones)")
     p.add_argument("--release", type=float, default=60.0, metavar="SECONDS",
-                   help="how slowly the noise sinks when the room gets quieter (default 60; "
-                        "a few seconds makes it follow the music closely)")
+                   help="with --follow: how slowly the noise sinks when the room gets quieter")
     p.add_argument("--exclusive", action="store_true",
                    help="open the headset in exclusive mode (other programs go silent); not needed")
     p.add_argument("--seconds", type=float, default=0.0, help="stop by itself after this long")

@@ -37,6 +37,8 @@ class Config:
     last_latency: float | None = None  # last round trip `run` measured, as a fallback
     mask_level_db: float = 26.0  # masking noise re. the room at the microphone
     mask_tilt_db: float = -3.0  # dB per octave, negative = darker
+    mask_shape: list | None = None  # the room's spectrum as `mask` learned it
+    mask_room_db: float | None = None  # ... and its level at the microphone
 
     @property
     def fs_d(self) -> float:
