@@ -2,6 +2,7 @@ import numpy as np
 
 from office_anc.config import Config
 from office_anc.dsp import (
+    CalibrationSession,
     Decimator,
     Interpolator,
     PathModel,
@@ -125,3 +126,32 @@ def test_config_roundtrip(tmp_path):
     assert back == cfg
     assert back.loop_model().offset == 12
     assert Config.load(tmp_path / "missing.json") == Config()
+
+
+def _run_session(session, gain_at, seconds, delay=30, noise=1e-3):
+    """Feed the session its own output through a delayed path whose gain changes over time."""
+    rng = np.random.default_rng(0)
+    played = np.zeros(int(seconds * FS_D) + 8)
+    for i in range(0, int(seconds * FS_D), 8):
+        heard = gain_at(i / FS_D) * played[i - delay:i - delay + 8] if i >= delay else np.zeros(8)
+        played[i:i + 8] = session.process(heard + noise * rng.standard_normal(8))
+        if session.finished:
+            break
+    return i / FS_D
+
+
+def test_calibration_waits_until_microphone_is_in_place():
+    session = CalibrationSession(FS_D, 40, 400, aim_seconds=30)
+    t_end = _run_session(session, lambda t: 0.001 if t < 6 else 0.5, seconds=40)
+    assert session.phase == "done"
+    assert t_end > 6 + 1.5 + 0.7 + 5 * 4096 / FS_D - 0.5  # did not start before the move
+    model, quality, _ = session.result()
+    assert quality > 0.9
+    assert abs(model.delay_samples() - 30) <= 1
+
+
+def test_calibration_gives_up_if_microphone_never_hears_the_headphone():
+    session = CalibrationSession(FS_D, 40, 400, aim_seconds=5)
+    _run_session(session, lambda t: 0.001, seconds=20)
+    assert session.phase == "failed"
+    assert session.best < 15 * session.base

@@ -105,21 +105,31 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
     from .engine import measure_path
 
     cfg = _apply_audio_args(Config.load(args.config), args)
+    aim = args.aim if args.aim is not None else (60.0 if args.position == "ear" else 0.0)
     if args.position == "ear":
-        print("Βαθμονόμηση ΑΥΤΙΟΥ: βγάλε τα ακουστικά και κράτα το μικρόφωνο μέσα στο\n"
-              "μαξιλαράκι του ακουστικού, εκεί που θα ήταν το αυτί σου. Μείνε ακίνητος.")
+        print("Βαθμονόμηση ΑΥΤΙΟΥ: βγάλε τα ακουστικά και φέρε το μικρόφωνο μέσα στο\n"
+              "μαξιλαράκι του ακουστικού, εκεί που θα ήταν το αυτί σου.")
     else:
         print("Βαθμονόμηση ΦΟΡΕΜΕΝΟΥ: φόρεσε τα ακουστικά κανονικά, με το μικρόφωνο στη\n"
               "θέση που θα έχει όταν δουλεύεις. Μη μιλάς.")
-    print("Θα ακουστεί ένα χαμηλό βουητό για περίπου 10 δευτερόλεπτα.")
+    if aim:
+        print(f"Θα ακουστεί ένα χαμηλό βουητό. Μετακίνησε το μικρόφωνο μέχρι το βουητό να κάνει\n"
+              f"ΜΙΑ ΜΙΚΡΗ ΠΑΥΣΗ: τότε η θέση είναι καλή. Μείνε ακίνητος για 10 δευτερόλεπτα ακόμα,\n"
+              f"μέχρι να σταματήσει οριστικά. (Αναμονή θέσης έως {aim:.0f} s.)")
+    else:
+        print("Θα ακουστεί ένα χαμηλό βουητό για περίπου 10 δευτερόλεπτα.")
     if not args.yes:
         for k in (3, 2, 1):
             print(f"  ξεκινά σε {k}...", end="\r", flush=True)
             time.sleep(1)
         print(" " * 30, end="\r")
 
-    model, quality, level_db, xruns = measure_path(
-        cfg, level=args.level, on_start=lambda e: print(e.describe()))
+    model, quality, level_db, xruns, session = measure_path(
+        cfg, level=args.level, aim_seconds=aim, on_start=lambda e: print(e.describe(), flush=True))
+    if aim:
+        import math
+        print(f"  θέση βρέθηκε       : σήμα {10 * math.log10(session.best / session.base):+.0f} dB "
+              "πάνω από τον θόρυβο του χώρου")
     delay_ms = 1e3 * model.delay_samples() / cfg.fs_d
     print(f"  καθυστέρηση βρόχου : {delay_ms:.1f} ms")
     print(f"  ενίσχυση βρόχου    : {model.gain():.3f}   (στάθμη στο μικρόφωνο {level_db:.1f} dBFS)")
@@ -252,6 +262,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="ear: μικρόφωνο μέσα στο ακουστικό · worn: ακουστικά φορεμένα κανονικά")
     _audio_args(p)
     p.add_argument("--level", type=float, default=0.2, help="ένταση δοκιμαστικού ήχου 0..1")
+    p.add_argument("--aim", type=float, metavar="SECONDS",
+                   help="αναμονή μέχρι το μικρόφωνο να ακούει καθαρά το ακουστικό "
+                        "(προεπιλογή 60 για ear, 0 για worn)")
     p.add_argument("--yes", action="store_true", help="χωρίς αντίστροφη μέτρηση")
     p.add_argument("--force", action="store_true", help="αποθήκευση ακόμα και με κακή μέτρηση")
     p.set_defaults(func=cmd_calibrate)

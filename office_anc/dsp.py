@@ -438,3 +438,94 @@ def average_periods(rec: np.ndarray, n_period: int, skip: int = 1) -> np.ndarray
     if k <= skip:
         raise ValueError("recording too short")
     return rec[skip * n_period : k * n_period].reshape(k - skip, n_period).mean(axis=0)
+
+
+class CalibrationSession:
+    """Plays the test signal, optionally waits for a good microphone position,
+    then records the response.  Pure sample-in / sample-out, no sound card.
+
+    With `aim_seconds` > 0 the session first listens to the room for a second,
+    then plays the test signal continuously until the microphone hears it
+    clearly and steadily (the microphone has been brought to the ear cup).  It
+    signals this with a short silence and only then starts measuring, so the
+    person holding the headset gets feedback through the sound itself.
+    """
+
+    def __init__(self, fs_d: float, f_lo: float, f_hi: float, *, periods: int = 5,
+                 level: float = 0.2, n_period: int = 4096, aim_seconds: float = 0.0,
+                 aim_db: float = 15.0):
+        self.fs_d = fs_d
+        self.exc = make_excitation(fs_d, f_lo, f_hi, n_period, level)
+        self.n_period = n_period
+        self.rec = np.zeros(periods * n_period)
+        self.aim_samples = int(aim_seconds * fs_d)
+        self.aim_ratio = 10 ** (aim_db / 10)
+        self.phase = "baseline" if aim_seconds > 0 else "measure"
+        self.base = 0.0  # in-band room power before the test signal
+        self.best = 0.0  # strongest steady pick-up seen while aiming
+        self._t = 0  # samples spent in the current phase
+        self._p = 0.0
+        self._run = 0
+        self._run_min = self._run_max = 0.0
+        self._fade = int(0.2 * fs_d)
+
+    @property
+    def finished(self) -> bool:
+        return self.phase in ("done", "failed")
+
+    def _enter(self, phase: str) -> None:
+        self.phase, self._t = phase, 0
+
+    def _play(self, k: int) -> np.ndarray:
+        idx = self._t + np.arange(k)
+        return self.exc[idx % self.n_period] * np.minimum(1.0, idx / self._fade)
+
+    def process(self, x_d: np.ndarray) -> np.ndarray:
+        k = len(x_d)
+        out = np.zeros(k)
+        power = float(x_d @ x_d) / max(1, k)
+        if self.phase == "baseline":
+            if self._t >= 0.3 * self.fs_d:  # skip the filters' start-up
+                self.base += power * k
+            self._t += k
+            if self._t >= 1.3 * self.fs_d:
+                self.base = max(self.base / (self._t - 0.3 * self.fs_d), 1e-12)
+                self._enter("aim")
+        elif self.phase == "aim":
+            out = self._play(k)
+            self._p += (1 - np.exp(-k / (0.3 * self.fs_d))) * (power - self._p)
+            self._t += k
+            if self._t > 0.6 * self.fs_d:
+                self.best = max(self.best, self._p)
+            if self._p > self.aim_ratio * self.base:
+                if self._run == 0:
+                    self._run_min = self._run_max = self._p
+                self._run += k
+                self._run_min = min(self._run_min, self._p)
+                self._run_max = max(self._run_max, self._p)
+                if self._run_max > 4 * self._run_min:  # handling noise, not a steady signal
+                    self._run = 0
+            else:
+                self._run = 0
+            if self._run >= 1.5 * self.fs_d:
+                self._enter("pause")
+            elif self._t >= self.aim_samples:
+                self._enter("failed")
+        elif self.phase == "pause":
+            self._t += k
+            if self._t >= 0.7 * self.fs_d:
+                self._enter("measure")
+        elif self.phase == "measure":
+            n = min(k, len(self.rec) - self._t)
+            self.rec[self._t : self._t + n] = x_d[:n]
+            out = self._play(k)
+            self._t += n
+            if self._t >= len(self.rec):
+                self._enter("done")
+        return out
+
+    def result(self) -> tuple[PathModel, float, float]:
+        """(model, quality 0..1, response level at the microphone in dBFS)."""
+        avg = average_periods(self.rec, self.n_period, skip=1)
+        model, quality = estimate_path(self.exc, avg)
+        return model, quality, 10 * np.log10(max(1e-20, float(np.mean(avg**2))))

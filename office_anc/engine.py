@@ -9,7 +9,7 @@ import numpy as np
 import sounddevice as sd
 
 from .config import Config
-from .dsp import Decimator, Interpolator, average_periods, estimate_path, make_excitation
+from .dsp import CalibrationSession, Decimator, Interpolator
 
 PREFERRED_HOSTAPI = "WASAPI"  # lowest latency of the standard Windows audio APIs
 
@@ -143,40 +143,30 @@ class DuplexEngine:
 
 
 def measure_path(cfg: Config, *, periods: int = 5, level: float = 0.2,
-                 n_period: int = 4096, on_start: Callable[[DuplexEngine], None] | None = None):
+                 aim_seconds: float = 0.0,
+                 on_start: Callable[[DuplexEngine], None] | None = None):
     """Play the test signal and fit the path from output to microphone.
 
     Returns (PathModel, quality 0..1, response level at the microphone in dBFS,
-    number of audio drop-outs).
+    number of audio drop-outs, the CalibrationSession).
     """
-    exc = make_excitation(cfg.fs_d, cfg.f_lo, cfg.f_hi, n_period, level)
-    total = periods * n_period
-    rec = np.zeros(total)
-    state = {"pos": 0}
-    fade = int(0.2 * cfg.fs_d)
-
-    def process_d(x_d: np.ndarray) -> np.ndarray:
-        i, k = state["pos"], len(x_d)
-        if i >= total:
-            return np.zeros(k)
-        k = min(k, total - i)
-        rec[i : i + k] = x_d[:k]
-        idx = i + np.arange(len(x_d))
-        out = exc[idx % n_period] * np.minimum(1.0, idx / fade)
-        state["pos"] = i + k
-        return out
-
-    engine = DuplexEngine(cfg, process_d)
+    session = CalibrationSession(cfg.fs_d, cfg.f_lo, cfg.f_hi, periods=periods,
+                                 level=level, aim_seconds=aim_seconds)
+    engine = DuplexEngine(cfg, session.process)
     with engine:
         if on_start:
             on_start(engine)
-        deadline = time.time() + 2.5 * total / cfg.fs_d + 5
-        while state["pos"] < total:
+        deadline = time.time() + aim_seconds + 2.5 * len(session.rec) / cfg.fs_d + 10
+        while not session.finished:
             engine.check()
             if time.time() > deadline:
                 raise RuntimeError("Η κάρτα ήχου δεν έδωσε δείγματα εγκαίρως.")
             time.sleep(0.05)
-    avg = average_periods(rec, n_period, skip=1)
-    model, quality = estimate_path(exc, avg)
-    level_db = 10 * np.log10(max(1e-20, float(np.mean(avg**2))))
-    return model, quality, level_db, engine.xruns
+    if session.phase == "failed":
+        gain_db = 10 * np.log10(max(session.best, 1e-20) / session.base)
+        raise RuntimeError(
+            f"Το μικρόφωνο δεν βρέθηκε αρκετά κοντά στο ακουστικό μέσα σε {aim_seconds:.0f} s. "
+            f"Το δυνατότερο σταθερό σήμα ήταν {gain_db:+.0f} dB πάνω από τον θόρυβο του χώρου "
+            "(χρειάζονται +15 dB). Δεν αποθηκεύτηκε τίποτα.")
+    model, quality, level_db = session.result()
+    return model, quality, level_db, engine.xruns, session
