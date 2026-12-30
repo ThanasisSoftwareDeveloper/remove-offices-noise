@@ -182,6 +182,72 @@ class DuplexEngine:
                 f"{'exclusive' if self.cfg.exclusive else 'shared'}")
 
 
+class OutputEngine:
+    """Plays what `source(frames)` returns: no microphone, large buffers.
+
+    For sound whose timing does not matter.  With nothing to keep in step
+    with, the host picks its own block size and a busy computer has a fifth
+    of a second of slack before the sound would break up.
+    """
+
+    def __init__(self, cfg: Config, source: Callable[[int], np.ndarray]):
+        self.cfg = cfg
+        self.source = source
+        self.out_idx = resolve_device(cfg.output_device, "output")
+        self.out_channels = min(2, sd.query_devices(self.out_idx)["max_output_channels"])
+        self.xruns = 0
+        self.load = 0.0
+        self.worst_gap = 0.0  # longest time between two callbacks, seconds
+        self.error: BaseException | None = None
+        self.stream: sd.OutputStream | None = None
+        self._last: float | None = None
+
+    def _callback(self, outdata, frames, time_info, status) -> None:
+        t0 = time.perf_counter()
+        if status:
+            self.xruns += 1
+        if self._last is not None:
+            self.worst_gap = max(self.worst_gap, t0 - self._last)
+        self._last = t0
+        try:
+            outdata[:] = self.source(frames)[:, None]
+        except BaseException as exc:  # never let an exception reach the audio thread
+            self.error = exc
+            outdata.fill(0)
+            raise sd.CallbackAbort from exc
+        used = (time.perf_counter() - t0) / (frames / self.cfg.fs)
+        self.load += 0.05 * (used - self.load)
+
+    def __enter__(self) -> "OutputEngine":
+        extra = None
+        if "WASAPI" in sd.query_hostapis(sd.query_devices(self.out_idx)["hostapi"])["name"]:
+            extra = sd.WasapiSettings(exclusive=self.cfg.exclusive,
+                                      auto_convert=not self.cfg.exclusive)
+        self.stream = sd.OutputStream(
+            samplerate=self.cfg.fs, blocksize=0, device=self.out_idx,
+            channels=self.out_channels, dtype="float32", latency=self.cfg.latency,
+            callback=self._callback, extra_settings=extra)
+        self.stream.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self.stream is not None:
+            self.stream.stop()
+            self.stream.close()
+            self.stream = None
+
+    def check(self) -> None:
+        if self.error is not None:
+            raise RuntimeError(f"Error in the audio processing: {self.error!r}")
+        if self.stream is not None and not self.stream.active:
+            raise RuntimeError("The audio stream stopped (was the device unplugged?).")
+
+    def describe(self) -> str:
+        return (f"  headphones: {sd.query_devices(self.out_idx)['name']}\n"
+                f"  stream    : {self.cfg.fs} Hz, output only, "
+                f"{'exclusive' if self.cfg.exclusive else 'through the Windows mixer'}")
+
+
 def measure_path(cfg: Config, *, periods: int = 5, level: float = 0.2,
                  aim_seconds: float = 0.0,
                  on_start: Callable[[DuplexEngine], None] | None = None):

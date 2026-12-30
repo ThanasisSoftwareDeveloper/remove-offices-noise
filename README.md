@@ -167,7 +167,8 @@ steady. The measurement is saved, so later starts play at once.
   the noise fades out for about ten seconds while it listens.
 - Timing does not matter here, so it runs through the Windows mixer with
   large buffers: other programs keep playing on the headset, and no
-  calibration is needed.
+  calibration is needed. The microphone is open only while the room is
+  being measured; the noise itself plays on an output-only stream.
 - A word or a cough during the measurement does not spoil it (it takes the
   median over time).
 - The noise never exceeds `--ceiling` (−20 dBFS by default).
@@ -182,6 +183,10 @@ steady. The measurement is saved, so later starts play at once.
 | `m` | measure the room again |
 | `s` | save level and colour |
 | `q` | quit |
+
+`mask --log mask.log` appends a line every 10 seconds with the level, the
+number of drop-outs and the longest wait between audio blocks, to check
+afterwards whether the sound broke up.
 
 Without the keyboard: `mask --level 38 --tilt -4`. Raise the level until the
 music is no longer recognisable, and no further.

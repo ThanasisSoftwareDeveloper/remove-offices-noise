@@ -372,7 +372,7 @@ def cmd_mask(args: argparse.Namespace) -> int:
 
 def _mask(args: argparse.Namespace) -> int:
     from .dsp import Masker
-    from .engine import DuplexEngine
+    from .engine import DuplexEngine, OutputEngine
 
     cfg = Config.load(args.config)
     # Timing does not matter for masking, so it goes through the Windows mixer
@@ -394,67 +394,118 @@ def _mask(args: argparse.Namespace) -> int:
         tilt_db=cfg.mask_tilt_db if args.tilt is None else args.tilt,
         ceiling_db=args.ceiling, learn=args.learn, reference=reference, follow=args.follow,
         guard_db=args.guard_db, release=args.release)
-    engine = DuplexEngine(stream, lambda x_d: 0.0 * x_d)
-    engine.raw = masker.process
     live = sys.stdout.isatty()
+    t_end = time.time() + args.seconds if args.seconds else None
+    log = open(args.log, "a", encoding="utf-8") if args.log else None
+    drop_outs = 0  # over the whole run, across the streams it opens
+    first = True
 
-    with engine:
-        print(engine.describe())
-        if masker.learning:
-            print(f"\nListening to the room for {masker.learn:.0f} seconds before playing anything, to learn\n"
-                  "how the music sounds. Keep the headset on and stay quiet.")
-        else:
-            print("\nUsing the room measurement saved earlier (m or --relearn measures again).")
-        if masker.follow and masker.level_db > masker.max_level_db:
-            print(f"Following the room is limited to +{masker.max_level_db:.0f} dB: above that the "
-                  "microphone hears the headphones.")
-        print("\nKeys:  space = on/off (compare)   + / - = noise level   [ / ] = darker / brighter\n"
-              "       m = measure the room again   s = save   q = quit\n")
-        t_status = 0.0
-        t_end = time.time() + args.seconds if args.seconds else None
-        try:
-            while t_end is None or time.time() < t_end:
-                engine.check()
-                while msvcrt and live and msvcrt.kbhit():
-                    key = msvcrt.getwch()
-                    if key in ("q", "Q", "\x1b"):
-                        raise KeyboardInterrupt
-                    if key == " ":
-                        masker.enabled = not masker.enabled
-                    elif key in "+=":
-                        masker.level_db = min(masker.max_level_db, masker.level_db + 1)
-                    elif key in "-_":
-                        masker.level_db = max(0.0, masker.level_db - 1)
-                    elif key == "]":
-                        masker.tilt_db = min(6.0, masker.tilt_db + 1)
-                    elif key == "[":
-                        masker.tilt_db = max(-12.0, masker.tilt_db - 1)
-                    elif key in "mM":
-                        masker.relearn()
-                    elif key in "sS":
-                        _save_fields(args.config, mask_level_db=masker.level_db,
-                                     mask_tilt_db=masker.tilt_db)
-                if masker.new_reference:
-                    masker.new_reference = False
-                    shape, room_db = masker.reference
-                    _save_fields(args.config, mask_shape=shape, mask_room_db=room_db)
-                    print(f"{chr(10) if live else ''}Room measured at {room_db:.1f} dBFS and saved.")
-                if time.time() - t_status > (0.25 if live else 2.0):
-                    t_status = time.time()
-                    state = ("LISTEN" if masker.learning else "VOICE" if masker.voice
-                             else "ON " if masker.enabled else "OFF")
-                    heard = (f"mic {masker.mic_db:6.1f} dB" if masker.learning
-                             else f"room {masker.room_db:6.1f} dB")
-                    print(f"{chr(13) if live else ''}[{state}] {heard}"
-                          f" | noise {masker.out_db:6.1f} dB"
-                          f" | level {min(masker.level_db, masker.max_level_db):+.0f} dB"
-                          f" | colour {masker.tilt_db:+.0f} dB/oct"
-                          f" | CPU {100 * engine.load:3.0f}% | drop-outs {engine.xruns}   ",
-                          end="" if live else "\n", flush=True)
-                time.sleep(0.03)
-        except KeyboardInterrupt:
-            pass
-        print("\nStopped.")
+    def note(text: str) -> None:
+        if log:
+            log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {text}\n")
+            log.flush()
+
+    def keys() -> None:
+        while msvcrt and live and msvcrt.kbhit():
+            key = msvcrt.getwch()
+            if key in ("q", "Q", "\x1b"):
+                raise KeyboardInterrupt
+            if key == " ":
+                masker.enabled = not masker.enabled
+            elif key in "+=":
+                masker.level_db = min(masker.max_level_db, masker.level_db + 1)
+            elif key in "-_":
+                masker.level_db = max(0.0, masker.level_db - 1)
+            elif key == "]":
+                masker.tilt_db = min(6.0, masker.tilt_db + 1)
+            elif key == "[":
+                masker.tilt_db = max(-12.0, masker.tilt_db - 1)
+            elif key in "mM" and not masker.learning:
+                masker.relearn()
+            elif key in "sS":
+                _save_fields(args.config, mask_level_db=masker.level_db,
+                             mask_tilt_db=masker.tilt_db)
+
+    note(f"start: level {masker.level_db:+.0f} dB, colour {masker.tilt_db:+.0f} dB/oct"
+         f"{', following the room' if masker.follow else ''}")
+    try:
+        while t_end is None or time.time() < t_end:
+            # The microphone is opened only while it is needed: to measure the
+            # room, or all the time with --follow.  Otherwise the noise plays
+            # on an output-only stream, which has nothing to fall out of step with.
+            listening = masker.follow or masker.learning
+            if listening:
+                engine = DuplexEngine(stream, lambda x_d: 0.0 * x_d)
+                engine.raw = masker.process
+            else:
+                engine = OutputEngine(stream, masker.render)
+            with engine:
+                if first:
+                    first = False
+                    print(engine.describe())
+                    if masker.learning:
+                        print(f"\nListening to the room for {masker.learn:.0f} seconds before playing "
+                              "anything, to learn\nhow the music sounds. Keep the headset on and stay quiet.")
+                    else:
+                        print("\nUsing the room measurement saved earlier (m or --relearn measures again).")
+                    if masker.follow and masker.level_db > masker.max_level_db:
+                        print(f"Following the room is limited to +{masker.max_level_db:.0f} dB: above "
+                              "that the microphone hears the headphones.")
+                    print("\nKeys:  space = on/off (compare)   + / - = noise level   "
+                          "[ / ] = darker / brighter\n"
+                          "       m = measure the room again   s = save   q = quit\n")
+                t_status = t_log = 0.0
+                switch_at = None
+                while t_end is None or time.time() < t_end:
+                    engine.check()
+                    keys()
+                    if masker.new_reference:
+                        masker.new_reference = False
+                        shape, room_db = masker.reference
+                        _save_fields(args.config, mask_shape=shape, mask_room_db=room_db)
+                        print(f"{chr(10) if live else ''}Room measured at {room_db:.1f} dBFS and saved.")
+                        note(f"room measured at {room_db:.1f} dBFS")
+                    now = time.time()
+                    if now - t_status > (0.25 if live else 2.0):
+                        t_status = now
+                        state = ("LISTEN" if masker.learning else "VOICE" if masker.voice
+                                 else "ON " if masker.enabled else "OFF")
+                        heard = (f"mic {masker.mic_db:6.1f} dB" if masker.learning and listening
+                                 else f"room {masker.room_db:6.1f} dB")
+                        print(f"{chr(13) if live else ''}[{state}] {heard}"
+                              f" | noise {masker.out_db:6.1f} dB"
+                              f" | level {min(masker.level_db, masker.max_level_db):+.0f} dB"
+                              f" | colour {masker.tilt_db:+.0f} dB/oct"
+                              f" | CPU {100 * engine.load:3.0f}%"
+                              f" | drop-outs {drop_outs + engine.xruns}   ",
+                              end="" if live else "\n", flush=True)
+                    if log and now - t_log > 10.0:
+                        if t_log:
+                            gap = getattr(engine, "worst_gap", 0.0)
+                            note(f"noise {masker.out_db:6.1f} dBFS | drop-outs {drop_outs + engine.xruns}"
+                                 f" | longest wait between blocks {1e3 * gap:4.0f} ms"
+                                 f" | CPU {100 * engine.load:3.0f}%"
+                                 f"{' | listening' if listening else ''}")
+                            if hasattr(engine, "worst_gap"):
+                                engine.worst_gap = 0.0
+                        t_log = now
+                    # change streams when the need for the microphone changes;
+                    # going to the microphone, first let the noise fade out
+                    if (masker.follow or masker.learning) != listening:
+                        if listening:
+                            break
+                        switch_at = switch_at or now + 1.0
+                        if now >= switch_at:
+                            break
+                    time.sleep(0.03)
+                drop_outs += engine.xruns
+    except KeyboardInterrupt:
+        pass
+    finally:
+        note(f"stop: drop-outs {drop_outs}")
+        if log:
+            log.close()
+    print("\nStopped.")
     return 0
 
 
@@ -539,6 +590,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="with --follow: how slowly the noise sinks when the room gets quieter")
     p.add_argument("--exclusive", action="store_true",
                    help="open the headset in exclusive mode (other programs go silent); not needed")
+    p.add_argument("--log", type=Path, metavar="FILE",
+                   help="append a line every 10 seconds to this file: level, drop-outs, timing")
     p.add_argument("--seconds", type=float, default=0.0, help="stop by itself after this long")
     p.set_defaults(func=cmd_mask)
 

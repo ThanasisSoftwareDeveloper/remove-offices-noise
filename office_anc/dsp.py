@@ -836,13 +836,17 @@ class Masker:
         self._tail = frame[self.hop :]
         return out
 
-    def process(self, x: np.ndarray) -> np.ndarray:
-        k = len(x)
-        self._x = np.concatenate([self._x, x])
-        while len(self._x) >= self.n:
-            self._analyse(self._x[: self.n])
-            self._x = self._x[self.hop :]
+    def render(self, k: int) -> np.ndarray:
+        """The next `k` samples of noise, without listening to anything."""
         while len(self._fifo) < k:
             self._fifo = np.concatenate([self._fifo, self._synth()])
         y, self._fifo = self._fifo[:k], self._fifo[k:]
         return np.clip(y, -0.9, 0.9)
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        """Listen to `x` from the microphone and return as many samples of noise."""
+        self._x = np.concatenate([self._x, x])
+        while len(self._x) >= self.n:
+            self._analyse(self._x[: self.n])
+            self._x = self._x[self.hop :]
+        return self.render(len(x))

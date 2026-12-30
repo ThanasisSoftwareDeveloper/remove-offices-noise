@@ -252,7 +252,11 @@ def test_masker_learns_the_room_then_plays_its_colour_at_the_set_level():
     # the noise sits where the room's sound is, not everywhere
     assert _band_rms(y[tail], 300, 1200) > 3 * _band_rms(y[tail], 2500, 8000)
 
-    # a stored reference is used straight away, with no listening first
+    # a stored reference is used straight away, with no listening first,
+    # and the noise can be made without a microphone at all
+    alone = Masker(FS, level_db=20.0, tilt_db=0.0, reference=masker.reference)
+    y3 = np.concatenate([alone.render(k) for k in (480, 1024, 7, 4800, 48000, 96000)])
+    assert abs(_db(y3[FS:]) - _db(x) - 20.0) < 2.0
     again = Masker(FS, level_db=20.0, tilt_db=0.0, reference=masker.reference)
     y2 = _mask(again, _room(4.0, 1e-5))
     assert abs(_db(y2[2 * FS :]) - _db(x) - 20.0) < 2.0
