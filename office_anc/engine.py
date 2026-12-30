@@ -9,7 +9,7 @@ import numpy as np
 import sounddevice as sd
 
 from .config import Config
-from .dsp import CalibrationSession, Decimator, Interpolator
+from .dsp import CalibrationSession, Decimator, Interpolator, LatencyProbe
 
 PREFERRED_HOSTAPI = "WASAPI"  # lowest latency of the standard Windows audio APIs
 
@@ -25,24 +25,24 @@ def _hostapi() -> tuple[int, dict]:
 
 def list_devices() -> str:
     api_index, api = _hostapi()
-    lines = [f"Συσκευές ήχου ({api['name']}):", ""]
+    lines = [f"Audio devices ({api['name']}):", ""]
     for i, dev in enumerate(sd.query_devices()):
         if dev["hostapi"] != api_index:
             continue
         kind = []
         if dev["max_input_channels"]:
-            kind.append("μικρόφωνο")
+            kind.append("microphone")
         if dev["max_output_channels"]:
-            kind.append("έξοδος")
+            kind.append("output")
         marks = []
         if i == api["default_input_device"]:
-            marks.append("προεπιλογή εισόδου")
+            marks.append("default input")
         if i == api["default_output_device"]:
-            marks.append("προεπιλογή εξόδου")
+            marks.append("default output")
         mark = f"  <- {', '.join(marks)}" if marks else ""
         lines.append(f"  [{i:2d}] {dev['name']}  ({'/'.join(kind)}, "
                      f"{int(dev['default_samplerate'])} Hz){mark}")
-    lines += ["", "Διάλεξε με --in / --out δίνοντας τον αριθμό ή μέρος του ονόματος."]
+    lines += ["", "Choose with --in / --out, giving the number or part of the name."]
     return "\n".join(lines)
 
 
@@ -53,13 +53,13 @@ def resolve_device(spec: str | int | None, kind: str) -> int:
     if spec is None:
         idx = api[f"default_{kind}_device"]
         if idx < 0:
-            raise RuntimeError(f"Δεν υπάρχει προεπιλεγμένη συσκευή ({kind}).")
+            raise RuntimeError(f"There is no default {kind} device.")
         return idx
     devices = sd.query_devices()
     if isinstance(spec, int) or str(spec).isdigit():
         idx = int(spec)
         if not 0 <= idx < len(devices) or not devices[idx][key]:
-            raise RuntimeError(f"Η συσκευή {idx} δεν είναι κατάλληλη ({kind}).")
+            raise RuntimeError(f"Device {idx} cannot be used as {kind}.")
         return idx
     cands = [i for i, d in enumerate(devices) if d["hostapi"] == api_index and d[key]]
     for i in cands:
@@ -68,8 +68,8 @@ def resolve_device(spec: str | int | None, kind: str) -> int:
     hits = [i for i in cands if str(spec).lower() in devices[i]["name"].lower()]
     if len(hits) != 1:
         raise RuntimeError(
-            f"Το «{spec}» ταιριάζει σε {len(hits)} συσκευές ({kind}). "
-            "Δες τη λίστα με:  python -m office_anc devices")
+            f"'{spec}' matches {len(hits)} {kind} devices. "
+            "See the list with:  python -m office_anc devices")
     return hits[0]
 
 
@@ -88,6 +88,8 @@ class DuplexEngine:
         self.load = 0.0
         self.error: BaseException | None = None
         self.stream: sd.Stream | None = None
+        # full-rate samples in -> out; while set it replaces `process_d`
+        self.raw: Callable[[np.ndarray], np.ndarray] | None = None
 
     def _callback(self, indata, outdata, frames, time_info, status) -> None:
         t0 = time.perf_counter()
@@ -97,7 +99,12 @@ class DuplexEngine:
             if frames != self.cfg.block:
                 outdata.fill(0)
                 return
-            y = self.itp.process(self.process_d(self.dec.process(indata[:, 0].astype(np.float64))))
+            x = indata[:, 0].astype(np.float64)
+            raw = self.raw
+            if raw is not None:
+                y = raw(x)
+            else:
+                y = self.itp.process(self.process_d(self.dec.process(x)))
             outdata[:] = y[:, None]
         except BaseException as exc:  # never let an exception reach the audio thread
             self.error = exc
@@ -111,13 +118,22 @@ class DuplexEngine:
         if "WASAPI" in sd.query_hostapis(sd.query_devices(self.out_idx)["hostapi"])["name"]:
             extra = sd.WasapiSettings(exclusive=self.cfg.exclusive,
                                       auto_convert=not self.cfg.exclusive)
-        self.stream = sd.Stream(
-            samplerate=self.cfg.fs, blocksize=self.cfg.block,
-            device=(self.in_idx, self.out_idx), channels=(1, self.out_channels),
-            dtype="float32", latency=self.cfg.latency, callback=self._callback,
-            extra_settings=extra,
-        )
-        self.stream.start()
+        try:
+            self.stream = sd.Stream(
+                samplerate=self.cfg.fs, blocksize=self.cfg.block,
+                device=(self.in_idx, self.out_idx), channels=(1, self.out_channels),
+                dtype="float32", latency=self.cfg.latency, callback=self._callback,
+                extra_settings=extra,
+            )
+            self.stream.start()
+        except sd.PortAudioError as exc:
+            if not self.cfg.exclusive:
+                raise
+            raise RuntimeError(
+                "The device did not open in exclusive mode. Close whatever else plays or records "
+                "sound on the headset (calls, music, browser) and try again, or run with "
+                f"--no-exclusive (much higher latency).\n  [{str(exc).splitlines()[0]}]"
+            ) from exc
         return self
 
     def __exit__(self, *exc) -> None:
@@ -128,18 +144,42 @@ class DuplexEngine:
 
     def check(self) -> None:
         if self.error is not None:
-            raise RuntimeError(f"Σφάλμα στην επεξεργασία ήχου: {self.error!r}")
+            raise RuntimeError(f"Error in the audio processing: {self.error!r}")
         if self.stream is not None and not self.stream.active:
-            raise RuntimeError("Η ροή ήχου σταμάτησε (αποσυνδέθηκε η συσκευή;).")
+            raise RuntimeError("The audio stream stopped (was the device unplugged?).")
+
+    def wait(self, done: Callable[[], bool], timeout: float) -> None:
+        deadline = time.time() + timeout
+        while not done():
+            self.check()
+            if time.time() > deadline:
+                raise RuntimeError("The sound card did not deliver samples in time.")
+            time.sleep(0.02)
+
+    def measure_latency(self, level: float = 0.1, min_db: float = 16.0) -> tuple[float, float]:
+        """Round trip of this stream in ms, and the confidence of the reading in dB.
+
+        Plays about 2.5 s of hiss; a faint pick-up is retried once, louder.
+        """
+        latency = psr = 0.0
+        for attempt_level in (level, min(0.5, 3 * level)):
+            probe = LatencyProbe(self.cfg.fs, level=attempt_level)
+            self.raw = probe.process
+            try:
+                self.wait(lambda: probe.finished, 3 * len(probe.rec) / self.cfg.fs + 5)
+            finally:
+                self.raw = None
+            latency, psr = probe.result()
+            if psr >= min_db:
+                break
+        return latency, psr
 
     def describe(self) -> str:
         devs = sd.query_devices()
-        lat = self.stream.latency if self.stream else (0.0, 0.0)
-        return (f"  μικρόφωνο : {devs[self.in_idx]['name']}\n"
-                f"  ακουστικά : {devs[self.out_idx]['name']}\n"
-                f"  ροή       : {self.cfg.fs} Hz, block {1e3 * self.cfg.block / self.cfg.fs:.1f} ms, "
-                f"{'exclusive' if self.cfg.exclusive else 'shared'}, δηλωμένη καθυστέρηση "
-                f"{1e3 * (lat[0] + lat[1]):.0f} ms")
+        return (f"  microphone: {devs[self.in_idx]['name']}\n"
+                f"  headphones: {devs[self.out_idx]['name']}\n"
+                f"  stream    : {self.cfg.fs} Hz, block {1e3 * self.cfg.block / self.cfg.fs:.1f} ms, "
+                f"{'exclusive' if self.cfg.exclusive else 'shared'}")
 
 
 def measure_path(cfg: Config, *, periods: int = 5, level: float = 0.2,
@@ -148,7 +188,8 @@ def measure_path(cfg: Config, *, periods: int = 5, level: float = 0.2,
     """Play the test signal and fit the path from output to microphone.
 
     Returns (PathModel, quality 0..1, response level at the microphone in dBFS,
-    number of audio drop-outs, the CalibrationSession).
+    number of audio drop-outs, the CalibrationSession, round trip of the stream
+    in ms, confidence of that reading in dB).
     """
     session = CalibrationSession(cfg.fs_d, cfg.f_lo, cfg.f_hi, periods=periods,
                                  level=level, aim_seconds=aim_seconds)
@@ -156,18 +197,17 @@ def measure_path(cfg: Config, *, periods: int = 5, level: float = 0.2,
     with engine:
         if on_start:
             on_start(engine)
-        deadline = time.time() + aim_seconds + 2.5 * len(session.rec) / cfg.fs_d + 10
-        while not session.finished:
-            engine.check()
-            if time.time() > deadline:
-                raise RuntimeError("Η κάρτα ήχου δεν έδωσε δείγματα εγκαίρως.")
-            time.sleep(0.05)
+        engine.wait(lambda: session.finished,
+                    aim_seconds + 2.5 * len(session.rec) / cfg.fs_d + 10)
+        latency = psr = 0.0
+        if session.phase == "done":  # same stream, microphone still in place
+            latency, psr = engine.measure_latency()
     if session.phase == "failed":
         gain_db = 10 * np.log10(max(session.best, 1e-20) / session.base)
         trace = " ".join(f"{v:+d}" for v in session.trace)
         raise RuntimeError(
-            f"Το μικρόφωνο δεν άκουσε σταθερά το ακουστικό μέσα σε {aim_seconds:.0f} s "
-            f"(χρειάζονται +15 dB πάνω από τον θόρυβο του χώρου για 1 s· μέγιστο {gain_db:+.0f} dB). "
-            f"Δεν αποθηκεύτηκε τίποτα.\nΣτάθμη ανά δευτερόλεπτο (dB πάνω από τον χώρο): {trace}")
+            f"The microphone did not hear the headphone steadily within {aim_seconds:.0f} s "
+            f"(it needs +15 dB above the room noise for 1 s; the most was {gain_db:+.0f} dB). "
+            f"Nothing was saved.\nLevel once a second (dB above the room): {trace}")
     model, quality, level_db = session.result()
-    return model, quality, level_db, engine.xruns, session
+    return model, quality, level_db, engine.xruns, session, latency, psr

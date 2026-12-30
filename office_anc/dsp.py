@@ -96,6 +96,22 @@ class PathModel:
     def shifted(self, k: int) -> "PathModel":
         return PathModel(max(0, self.offset + int(k)), self.taps)
 
+    def delayed(self, d: float) -> "PathModel":
+        """The same response `d` samples later; `d` may be fractional or negative."""
+        whole = int(np.floor(d))
+        frac = float(d) - whole
+        taps, offset = self.taps, self.offset + whole
+        if 1e-3 < frac < 1 - 1e-3:
+            half = 8  # Hann-windowed sinc, accurate over the whole working band
+            k = np.arange(-half, half + 1) - frac
+            kern = np.sinc(k) * 0.5 * (1 + np.cos(np.pi * k / (half + 1)))
+            taps, offset = np.convolve(taps, kern / kern.sum()), offset - half
+        elif frac >= 1 - 1e-3:
+            offset += 1
+        if offset < 0:
+            taps, offset = taps[-offset:], 0
+        return PathModel(offset, taps)
+
     def delay_samples(self) -> int:
         return self.offset + int(np.argmax(np.abs(self.taps)))
 
@@ -532,3 +548,87 @@ class CalibrationSession:
         avg = average_periods(self.rec, self.n_period, skip=1)
         model, quality = estimate_path(self.exc, avg)
         return model, quality, 10 * np.log10(max(1e-20, float(np.mean(avg**2))))
+
+
+# --------------------------------------------------------------------------
+# Stream latency probe
+# --------------------------------------------------------------------------
+
+
+def make_probe(fs: float, n_period: int, f_lo: float = 700.0, f_hi: float = 7000.0,
+               seed: int = 3) -> np.ndarray:
+    """One period of a wideband hiss with peak 1, for timing measurements."""
+    rng = np.random.default_rng(seed)
+    freqs = np.fft.rfftfreq(n_period, 1 / fs)
+    band = (freqs >= f_lo) & (freqs <= min(f_hi, 0.45 * fs))
+    spec = np.zeros(len(freqs), dtype=complex)
+    spec[band] = np.exp(2j * np.pi * rng.random(int(band.sum())))
+    x = np.fft.irfft(spec, n_period)
+    return x / np.max(np.abs(x))
+
+
+def probe_delay(exc: np.ndarray, avg: np.ndarray, fs: float) -> tuple[float, float]:
+    """Delay of `avg` (one averaged period) behind `exc`, and how sure it is.
+
+    Returns (delay in samples, peak-to-background ratio in dB).  The first
+    strong arrival wins over a later, slightly stronger reflection.
+    """
+    n = len(exc)
+    xc = np.fft.irfft(np.fft.rfft(avg) * np.conj(np.fft.rfft(exc)), n)
+    env = np.abs(signal.hilbert(xc))
+    top = int(np.argmax(env))
+    back = np.arange(top - int(5e-3 * fs), top + 1) % n
+    strong = back[(env[back] >= 0.5 * env[top])
+                  & (env[back] >= env[(back - 1) % n]) & (env[back] >= env[(back + 1) % n])]
+    pk = int(strong[0]) if len(strong) else top
+    a, b, c = env[(pk - 1) % n], env[pk], env[(pk + 1) % n]
+    denom = a - 2 * b + c
+    frac = 0.5 * (a - c) / denom if denom < 0 else 0.0
+    keep = np.ones(n, dtype=bool)
+    keep[(top + np.arange(-int(8e-3 * fs), int(8e-3 * fs) + 1)) % n] = False
+    background = float(np.sqrt(np.mean(env[keep] ** 2))) + 1e-30
+    return pk + float(frac), 20 * np.log10(max(env[top], 1e-30) / background)
+
+
+class LatencyProbe:
+    """Measures the round trip of the sound card stream it is run on.
+
+    Works at the full sample rate, sample-in / sample-out like the other
+    sessions.  The hiss it plays is found again in the microphone signal by
+    correlation, which works even when the microphone hears the headphone only
+    faintly - so the headset can be worn normally while it runs.
+    """
+
+    def __init__(self, fs: float, *, periods: int = 4, level: float = 0.1,
+                 period_seconds: float = 0.5):
+        self.fs = float(fs)
+        self.n_period = int(period_seconds * fs)
+        self.exc = make_probe(fs, self.n_period)
+        self.level = float(level)
+        self.rec = np.zeros((periods + 1) * self.n_period)  # first period is run-in
+        self._t = 0
+        self._fade = int(0.02 * fs)
+
+    @property
+    def finished(self) -> bool:
+        return self._t >= len(self.rec)
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        k = len(x)
+        left = len(self.rec) - self._t
+        if left <= 0:
+            return np.zeros(k)
+        n = min(k, left)
+        idx = self._t + np.arange(n)
+        self.rec[idx] = x[:n]
+        out = np.zeros(k)
+        ramp = np.minimum(1.0, np.minimum(idx, len(self.rec) - 1 - idx) / self._fade)
+        out[:n] = self.level * ramp * self.exc[idx % self.n_period]
+        self._t += n
+        return out
+
+    def result(self) -> tuple[float, float]:
+        """(round-trip latency in milliseconds, confidence in dB)."""
+        avg = average_periods(self.rec, self.n_period, skip=1)
+        delay, psr = probe_delay(self.exc, avg, self.fs)
+        return 1e3 * delay / self.fs, psr

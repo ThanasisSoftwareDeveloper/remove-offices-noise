@@ -231,10 +231,10 @@ def report(latencies: list[float], seconds: float = 30.0, wav: str | None = None
     else:
         t = np.arange(int(fs * seconds)) / fs
         hum = sum(a * np.sin(2 * np.pi * f * t) for f, a in ((50, 0.1), (100, 0.06), (150, 0.03), (310, 0.02)))
-        sources["Σταθερό βουητό (50 Hz + αρμονικές)"] = hum
-        sources["Μουσική (συνθετική)"] = synth_music(fs, seconds)
-        sources["Ομιλία (συνθετική)"] = synth_speech(fs, seconds)
-    head = "  καθυστέρηση | " + " | ".join(f"{lo:>4}-{hi:<4} Hz" for lo, hi in BANDS) + " |    σύνολο"
+        sources["Steady hum (50 Hz + harmonics)"] = hum
+        sources["Music (synthetic)"] = synth_music(fs, seconds)
+        sources["Speech (synthetic)"] = synth_speech(fs, seconds)
+    head = "      latency | " + " | ".join(f"{lo:>4}-{hi:<4} Hz" for lo, hi in BANDS) + " |     total"
     lines = []
     for name, src in sources.items():
         lines += ["", name, head, "  " + "-" * (len(head) - 2)]
@@ -242,5 +242,5 @@ def report(latencies: list[float], seconds: float = 30.0, wav: str | None = None
             r = simulate(src, fs, lat)
             cells = " | ".join(f"{r['bands'][b]:+9.1f} dB" for b in BANDS)
             lines.append(f"  {lat:8.1f} ms | {cells} | {r['total']:+6.1f} dB")
-    lines += ["", "Αρνητικό = πιο ήσυχα στο αυτί. Η μπάντα 400-4000 Hz δεν αγγίζεται σκόπιμα."]
+    lines += ["", "Negative = quieter at the ear. The 400-4000 Hz band is left alone on purpose."]
     return "\n".join(lines)

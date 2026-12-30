@@ -1,68 +1,78 @@
 # remove-offices-noise
 
-Ενεργή ακύρωση της μουσικής του γραφείου με ένα συνηθισμένο headset υπολογιστή.
-Το πρόγραμμα ακούει τον χώρο από το μικρόφωνο και παίζει στα ακουστικά τον
-**αντίθετο ήχο** (αντι-ήχο), ώστε η μουσική να εξασθενεί στο αυτί. Οι ομιλίες
-αφήνονται σκόπιμα ανέγγιχτες.
+Software active noise cancelling for background office music, using an ordinary
+PC headset. The program listens to the room through the headset microphone and
+plays the **opposite sound** (anti-noise) in the headphones, so the music gets
+weaker at the ear. Speech is left alone on purpose.
 
-> **In English:** software active noise cancelling for background office music
-> using an ordinary PC headset. Because a sound card is far too slow for
-> classic ANC, the program *predicts* the music a few milliseconds ahead and
-> plays the inverted prediction, so the anti-noise arrives on time instead of
-> as an echo. Works best on steady, tonal, low-frequency sound; speech is left
-> alone. Windows, Python 3.10+.
+Windows, Python 3.10+.
 
-## Πώς δουλεύει
+## How it works
 
-Ο ήχος χρειάζεται λιγότερο από ένα χιλιοστό του δευτερολέπτου για να πάει από
-το μικρόφωνο στο αυτί. Η κάρτα ήχου χρειάζεται 5 έως 50 ms για να περάσει ένα
-δείγμα από το μικρόφωνο στα ακουστικά. Αν απλώς αντιστρέφαμε το σήμα του
-μικροφώνου, ο αντι-ήχος θα έφτανε αργά και θα ακουγόταν σαν ηχώ.
+Sound needs less than a millisecond to travel from the microphone to the ear.
+A sound card needs 15 to 120 ms to pass a sample from the microphone to the
+headphones. Simply inverting the microphone signal would deliver the anti-noise
+late, and it would sound like an echo.
 
-Γι' αυτό το πρόγραμμα **προβλέπει**:
+So the program **predicts**:
 
-1. **Μετράει την καθυστέρηση.** Η βαθμονόμηση παίζει ένα δοκιμαστικό σήμα και
-   μετράει ακριβώς πόσο αργεί και πώς αλλοιώνεται ο ήχος στη διαδρομή
-   πρόγραμμα → κάρτα ήχου → ακουστικό → μικρόφωνο.
-2. **Μαθαίνει συνεχώς έναν προγνώστη.** Ένα προσαρμοστικό φίλτρο (modified
-   filtered-x NLMS) μαθαίνει να υπολογίζει πώς θα είναι η μουσική *μετά από
-   τόσα ms όση η καθυστέρηση* και στέλνει το αντίθετο αυτής της πρόβλεψης.
-   Έτσι ο αντι-ήχος φτάνει στην ώρα του.
-3. **Δουλεύει μόνο στα 40–400 Hz.** Εκεί βρίσκεται το μπάσο και το «σώμα» της
-   μουσικής που περνάει από τα ακουστικά, και εκεί η πρόβλεψη είναι εφικτή.
-4. **Δεν πειράζει τις ομιλίες.** Η ομιλία δεν είναι προβλέψιμη, οπότε ο
-   προβλέπτης δεν τη «πιάνει». Ένας δείκτης εμπιστοσύνης χαμηλώνει αυτόματα
-   τον αντι-ήχο όταν η πρόβλεψη δεν πετυχαίνει, και μια προστασία φωνής τον
-   παγώνει όταν μιλάς εσύ στο μικρόφωνο.
-5. **Αφαιρεί τον δικό του ήχο από το μικρόφωνο**, για να μη δημιουργηθεί
-   μικροφωνισμός.
+1. **It measures the latency.** Calibration plays a test signal and measures
+   exactly how late and how coloured the sound arrives on the way
+   program → sound card → headphone → microphone.
+2. **It keeps learning a predictor.** An adaptive filter (modified filtered-x
+   NLMS) learns what the music will be *as many milliseconds ahead as the
+   latency* and plays the inverse of that prediction, so the anti-noise arrives
+   on time.
+3. **It measures the latency again at every start.** The round trip of the
+   sound card changes by a millisecond or two every time the stream is opened.
+   A short hiss at start-up measures it, and the calibrated response is moved
+   by the difference (fractions of a sample included).
+4. **It works only at 40–400 Hz.** That is where prediction is possible and
+   where headphones block the least.
+5. **It leaves speech alone.** Speech is not predictable, so the predictor does
+   not catch it. A confidence figure turns the anti-noise down by itself when
+   the prediction misses, and a voice guard freezes it while you talk.
+6. **It removes its own sound from the microphone signal**, so it cannot howl.
 
-## Τι να περιμένεις
+## What to expect
 
-Η πρόβλεψη πετυχαίνει όσο πιο σταθερός είναι ο ήχος και όσο μικρότερη η
-καθυστέρηση. Τα παρακάτω είναι από την ενσωματωμένη προσομοίωση
-(`python -m office_anc simulate`), που τρέχει ακριβώς τον ίδιο κώδικα
-βαθμονόμησης και ακύρωσης σε ένα προσομοιωμένο headset. Αρνητικό = πιο ήσυχα.
+Prediction works better the steadier the sound and the lower the latency. The
+table is from the built-in simulation (`python -m office_anc simulate`), which
+runs the very same calibration and cancelling code on a simulated headset.
+Negative = quieter.
 
-| Ήχος | Καθυστέρηση | 40–120 Hz | 120–250 Hz | 250–400 Hz | Σύνολο |
+| Sound | Latency | 40–120 Hz | 120–250 Hz | 250–400 Hz | Total |
 |---|---|---|---|---|---|
-| Σταθερό βουητό (50 Hz + αρμονικές) | 5 ms | −47 dB | −33 dB | −26 dB | −39 dB |
+| Steady hum (50 Hz + harmonics) | 5 ms | −47 dB | −33 dB | −26 dB | −39 dB |
 | | 20 ms | −45 dB | −31 dB | −27 dB | −39 dB |
 | | 40 ms | −45 dB | −31 dB | −26 dB | −38 dB |
-| Μουσική (μπάσο, συγχορδίες, κρουστά, αντήχηση) | 5 ms | −6,0 dB | −4,2 dB | −1,3 dB | −4,0 dB |
-| | 10 ms | −4,6 dB | −3,4 dB | −0,4 dB | −3,2 dB |
-| | 20 ms | −3,8 dB | −3,9 dB | −0,2 dB | −2,8 dB |
-| | 40 ms | −2,8 dB | −2,8 dB | −0,1 dB | −2,1 dB |
-| Ομιλία | 5–40 ms | −0,5 έως +1,3 dB | −0,4 έως +2,0 dB | −0,6 έως +1,1 dB | 0,0 έως +0,1 dB |
+| Music (bass, chords, drums, reverb) | 5 ms | −6.0 dB | −4.2 dB | −1.3 dB | −4.0 dB |
+| | 10 ms | −4.6 dB | −3.4 dB | −0.4 dB | −3.2 dB |
+| | 20 ms | −3.8 dB | −3.9 dB | −0.2 dB | −2.8 dB |
+| | 40 ms | −2.8 dB | −2.8 dB | −0.1 dB | −2.1 dB |
+| Speech | 5–40 ms | −0.5 to +1.3 dB | −0.4 to +2.0 dB | −0.6 to +1.1 dB | 0.0 to +0.1 dB |
 
-Με απλά λόγια: σταθερά βουητά και παρατεταμένες νότες εξαφανίζονται σχεδόν
-τελείως, ακόμα και με μεγάλη καθυστέρηση. Σε κανονική μουσική, τα χτυπήματα και
-οι αλλαγές νότας δεν προβλέπονται, οπότε η μείωση είναι λίγα dB στο μπάσο και
-μεγαλώνει όσο πέφτει η καθυστέρηση. Τα πρίμα (πάνω από 400 Hz) δεν αλλάζουν.
-Τα νούμερα είναι προσομοίωσης· σε πραγματικό χώρο εξαρτώνται και από το πόσο
-ίδιος είναι ο ήχος στο μικρόφωνο και στο αυτί.
+In plain words: steady hums and held notes almost disappear, even at high
+latency. In ordinary music the hits and note changes cannot be predicted, so
+the reduction is a few dB in the bass. Everything above 400 Hz is unchanged.
 
-## Εγκατάσταση
+### Measured on a Microsoft LifeChat LX-3000
+
+| What | Result |
+|---|---|
+| Round trip through the Windows mixer (shared mode) | 122 ms |
+| Round trip in WASAPI exclusive mode, 4 ms blocks | 17–23 ms, different at every start |
+| Whole loop including the program's filters | about 25 ms |
+| Room music at the boom microphone, 40–120 Hz | −97 dBFS (nothing there) |
+| Room music at the boom microphone, 120–400 Hz | about −68 dBFS, close to the microphone's own noise |
+| Reduction the predictor reports on that music | 0 to −3 dB |
+
+Exclusive mode is what makes the timing workable, so it is the default. The
+weak point on this headset is the microphone: it is a close-talk microphone
+that picks up little of the room below 400 Hz, and the program can only cancel
+what the microphone hears.
+
+## Install
 
 ```powershell
 git clone https://github.com/ThanasisSoftwareDeveloper/remove-offices-noise.git
@@ -74,106 +84,104 @@ cd remove-offices-noise
 python -m pip install -r requirements.txt
 ```
 
-## Χρήση
+## Use
 
-**1. Βρες τις συσκευές**
+**1. Find the devices**
 
 ```powershell
 python -m office_anc devices
 ```
 
-**2. Σιωπηλός έλεγχος** (δεν παίζει ήχο· δείχνει στάθμη μικροφώνου και φορτίο)
+**2. Check** (shows microphone level, load and the sound card's round trip;
+plays a short hiss)
 
 ```powershell
-python -m office_anc check --in LifeChat --out LifeChat
+python -m office_anc check --in LifeChat --out LifeChat --latency-test
 ```
 
-**3. Βαθμονόμηση αυτιού.** Βγάλε τα ακουστικά και φέρε το μικρόφωνο μέσα στο
-μαξιλαράκι του ακουστικού, εκεί που θα ήταν το αυτί. Αν ο βραχίονας δεν φτάνει
-στο δικό του ακουστικό, δίπλωσε το headset ώστε τα δύο ακουστικά να κοιτάζουν
-το ένα το άλλο και πιάσε το μικρόφωνο ανάμεσά τους.
+**3. Ear calibration.** Take the headset off and bring the microphone to the
+ear cushion of one headphone, where your ear would be, as close as it gets.
 
-Ακούγεται ένα χαμηλό βουητό. Μετακίνησε το μικρόφωνο μέχρι το βουητό να κάνει
-**μια μικρή παύση**: αυτό σημαίνει ότι η θέση είναι καλή. Μείνε ακίνητος για 10
-δευτερόλεπτα ακόμα, μέχρι να σταματήσει οριστικά. Το πρόγραμμα περιμένει τη
-σωστή θέση έως 60 δευτερόλεπτα (`--aim`).
+You hear a low hum. Move the microphone until the hum makes **one short
+pause**: the position is good. Hold still for 13 more seconds: 10 of hum, then
+a short hiss. The program waits up to 60 seconds for the position (`--aim`).
 
 ```powershell
 python -m office_anc calibrate ear --in LifeChat --out LifeChat
 ```
 
-**4. Βαθμονόμηση φορεμένου.** Φόρεσε τα ακουστικά κανονικά, με το μικρόφωνο
-στη θέση εργασίας, χωρίς να μιλάς.
+**4. Worn calibration (optional).** Wear the headset normally, microphone in
+its working position, without speaking. It measures how much of the anti-noise
+leaks back into the microphone.
 
 ```powershell
 python -m office_anc calibrate worn
 ```
 
-**5. Τρέξε το**
+**5. Run it**
 
 ```powershell
 python -m office_anc run
 ```
 
-Πλήκτρα όσο τρέχει:
+While it runs the headset plays no sound from other programs (exclusive mode).
 
-| Πλήκτρο | Τι κάνει |
+| Key | What it does |
 |---|---|
-| διάστημα | on/off, για να συγκρίνεις με και χωρίς |
-| `+` / `-` | ένταση του αντι-ήχου |
-| `[` / `]` | χρονισμός: πιο νωρίς / πιο αργά, 0,5 ms ανά βήμα |
-| `r` | επανεκκίνηση του προβλέπτη |
-| `s` | αποθήκευση έντασης και χρονισμού |
-| `q` | έξοδος |
+| space | on/off, to compare with and without |
+| `+` / `-` | anti-noise level, 1 dB a step |
+| `[` / `]` | timing: earlier / later, 0.5 ms a step |
+| `r` | restart the predictor |
+| `s` | save level and timing |
+| `q` | quit |
 
-Η γραμμή κατάστασης δείχνει τη στάθμη εισόδου, τη μείωση που προβλέπει το
-μοντέλο (με το ποσοστό εμπιστοσύνης), τη στάθμη εξόδου, το φορτίο CPU και τις
-διακοπές ήχου.
+The status line shows the input level, the reduction the model predicts (with
+its confidence), the output level, CPU load and audio drop-outs.
 
-Οι ρυθμίσεις και οι βαθμονομήσεις αποθηκεύονται στο `anc_config.json`. Αν
-αλλάξεις συσκευή ή ρυθμίσεις ήχου, χρειάζεται νέα βαθμονόμηση, γιατί αλλάζει η
-καθυστέρηση.
+Settings and calibrations are stored in `anc_config.json`. A calibration stays
+valid when you change the block size; a different device, sample rate or
+shared/exclusive mode needs a new one.
 
-## Αν καθυστερεί ή δεν ακυρώνει αρκετά
+## If it does not cancel enough
 
-Η βαθμονόμηση τυπώνει την «καθυστέρηση βρόχου». Όσο πιο μικρή, τόσο καλύτερα.
+- **Level and timing by ear:** with music playing, press `+` `-` and `[` `]`
+  until it sounds quietest, then `s`. If the microphone could not go right
+  inside the ear cushion during calibration, the calibrated level is too loud:
+  start low (`run --gain 0.25`) and raise it.
+- **Smaller blocks:** `--block-ms 2` saves about a millisecond. If the status
+  line shows drop-outs, go back up (`--block-ms 8`).
+- **Through the Windows mixer:** `--no-exclusive` lets other programs keep
+  playing, but at around 120 ms only steady hums can be cancelled.
+- **If exclusive mode does not open:** close whatever else is playing or
+  recording on the headset (calls, music, browser tabs).
+- **If the microphone cannot reach the headphone at all:** do only
+  `calibrate worn` and use `run --loop-from-worn 10`, setting the level by ear.
+- **If it cuts out when you talk**, or you do not want the voice guard:
+  `run --guard-db 0`.
 
-- **Exclusive mode:** `calibrate ear --exclusive` (και μετά ξανά `calibrate worn`).
-  Παρακάμπτει τον μίκτη των Windows και συνήθως κόβει δεκάδες ms. Όσο τρέχει,
-  η συσκευή δεν παίζει ήχο από άλλα προγράμματα.
-- **Μικρότερο block:** `--block-ms 2`. Αν εμφανιστούν «διακοπές» στη γραμμή
-  κατάστασης, ανέβασέ το ξανά (`--block-ms 8`).
-- **Χρονισμός και ένταση με το αυτί:** με μουσική να παίζει, πάτα `[` `]` και
-  `+` `-` μέχρι να ακούγεται λιγότερο, και μετά `s`. Αυτό διορθώνει τη διαφορά
-  ανάμεσα στη θέση του μικροφώνου και του αυτιού.
-- **Αν το μικρόφωνο δεν φτάνει στο ακουστικό** για τη βαθμονόμηση αυτιού: κάνε
-  μόνο `calibrate worn` και τρέξε `run --loop-from-worn 10`, ρυθμίζοντας την
-  ένταση με το αυτί.
-- **Αν κόβεται όταν μιλάς** ή δεν θες την προστασία φωνής: `run --guard-db 0`.
+## Safety
 
-## Ασφάλεια
+The output has a hard ceiling (`--max-out`, half of full scale by default) and
+a watchdog that clears the predictor if the output sticks to the ceiling.
+Always start with a low Windows volume.
 
-Η έξοδος έχει σκληρό ανώτατο όριο (`--max-out`, προεπιλογή το μισό της
-κλίμακας) και έναν επιτηρητή που μηδενίζει τον προβλέπτη αν η έξοδος κολλήσει
-στο όριο. Ξεκίνα πάντα με χαμηλή ένταση στα Windows.
+## Code
 
-## Κώδικας
-
-| Αρχείο | Περιεχόμενο |
+| File | Contents |
 |---|---|
-| `office_anc/dsp.py` | υποδειγματοληψία, προβλέπτης/ακυρωτής, μαθηματικά βαθμονόμησης |
-| `office_anc/engine.py` | ροή ήχου πραγματικού χρόνου (PortAudio / WASAPI) |
-| `office_anc/simulate.py` | προσομοίωση χωρίς κάρτα ήχου, συνθετική μουσική και ομιλία |
-| `office_anc/config.py` | ρυθμίσεις και αποθηκευμένες βαθμονομήσεις |
-| `office_anc/__main__.py` | εντολές γραμμής εντολών |
-| `tests/` | αυτόματα tests (`python -m pytest`) |
+| `office_anc/dsp.py` | rate conversion, predictor/canceller, calibration and latency maths |
+| `office_anc/engine.py` | real-time audio stream (PortAudio / WASAPI) |
+| `office_anc/simulate.py` | simulation without a sound card, synthetic music and speech |
+| `office_anc/config.py` | settings and stored calibrations |
+| `office_anc/__main__.py` | command line |
+| `tests/` | automatic tests (`python -m pytest`) |
 
-Δοκίμασε την προσομοίωση με δικό σου ήχο:
+Try the simulation on your own recording:
 
 ```powershell
 python -m office_anc simulate --wav my_office.wav --latency-ms 10 20 40
 ```
 
-## Άδεια
+## License
 
 MIT

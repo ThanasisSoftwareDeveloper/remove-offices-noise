@@ -5,6 +5,7 @@ from office_anc.dsp import (
     CalibrationSession,
     Decimator,
     Interpolator,
+    LatencyProbe,
     PathModel,
     PredictiveCanceller,
     average_periods,
@@ -118,7 +119,7 @@ def test_simulation_cancels_hum_and_leaves_speech_alone():
 
 
 def test_config_roundtrip(tmp_path):
-    cfg = Config(input_device="Μικρόφωνο", gain=0.8, trim=-2,
+    cfg = Config(input_device="Mikrofon äöü", gain=0.8, trim=-2,
                  loop=PathModel(12, np.array([0.5, 0.1])).to_dict())
     path = tmp_path / "c.json"
     cfg.save(path)
@@ -157,3 +158,43 @@ def test_calibration_gives_up_if_microphone_never_hears_the_headphone():
     assert session.phase == "failed"
     assert session.best < 15 * session.base
     assert len(session.trace) == 5
+
+
+def test_path_model_can_be_moved_by_a_fraction_of_a_sample():
+    model = PathModel(10, np.array([0.2, 1.0, -0.4, 0.1]))
+    t = np.arange(4000) / FS_D
+    for d in (0.3, 2.6, -1.25, 3.0):
+        for f in (40, 150, 400):
+            want = model.apply(np.sin(2 * np.pi * f * (t - d / FS_D)))
+            got = model.delayed(d).apply(np.sin(2 * np.pi * f * t))
+            assert np.max(np.abs(want[500:] - got[500:])) < 0.01
+
+
+def _run_probe(latency_ms, gain, noise, block=192):
+    probe = LatencyProbe(FS)
+    delay = latency_ms * 1e-3 * FS
+    played = np.zeros(len(probe.rec) + block)
+    rng = np.random.default_rng(0)
+    n = 0
+    while not probe.finished:
+        pos = n + np.arange(block) - delay
+        i0 = np.floor(pos).astype(int)
+        frac = pos - i0
+        a = np.where(i0 >= 0, played[np.maximum(i0, 0)], 0.0)
+        b = np.where(i0 + 1 >= 0, played[np.maximum(i0 + 1, 0)], 0.0)
+        mic = gain * ((1 - frac) * a + frac * b) + noise * rng.standard_normal(block)
+        played[n : n + block] = probe.process(mic)
+        n += block
+    return probe.result()
+
+
+def test_latency_probe_finds_the_round_trip_even_from_a_faint_pick_up():
+    for latency_ms in (17.77, 20.3, 122.4):
+        got, confidence = _run_probe(latency_ms, gain=0.005, noise=0.0005)
+        assert abs(got - latency_ms) < 0.05
+        assert confidence > 16
+
+
+def test_latency_probe_reports_low_confidence_when_nothing_is_heard():
+    _, confidence = _run_probe(20.0, gain=0.0, noise=0.001)
+    assert confidence < 16

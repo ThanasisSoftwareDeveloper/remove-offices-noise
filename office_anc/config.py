@@ -20,7 +20,7 @@ class Config:
     block: int = 192
     f_lo: float = 40.0
     f_hi: float = 400.0
-    exclusive: bool = False
+    exclusive: bool = True
     latency: float | str = "low"
     gain: float = 1.0
     trim: int = 0
@@ -28,6 +28,12 @@ class Config:
     loop_quality: float = 0.0
     feedback: dict | None = None
     feedback_quality: float = 0.0
+    # Round trip of the sound card stream (ms) while each path was measured.
+    # It changes a little every time the stream is opened, so `run` measures
+    # it again and moves the stored responses by the difference.
+    loop_latency: float | None = None
+    feedback_latency: float | None = None
+    mic_distance_cm: float = 10.0  # ear cup to microphone when worn
 
     @property
     def fs_d(self) -> float:
@@ -40,8 +46,9 @@ class Config:
         return PathModel.from_dict(self.feedback) if self.feedback else None
 
     def same_audio_setup(self, other: "Config") -> bool:
-        keys = ("input_device", "output_device", "fs", "decim", "block",
-                "f_lo", "f_hi", "exclusive", "latency")
+        keys = ["input_device", "output_device", "fs", "decim", "f_lo", "f_hi", "exclusive"]
+        if self.loop_latency is None and self.feedback_latency is None:
+            keys += ["block", "latency"]  # old calibration without a latency reference
         return all(getattr(self, k) == getattr(other, k) for k in keys)
 
     def save(self, path: Path = DEFAULT_PATH) -> None:
