@@ -248,8 +248,12 @@ class PredictiveCanceller:
     # -- configuration ------------------------------------------------------
 
     def _set_loop(self, loop: PathModel) -> None:
+        # The predictor works on a loop scaled to unit gain and the output is
+        # scaled back, so that its step size and noise floor do not depend on
+        # how loud the headphone happens to be at the microphone.
+        g = max(loop.gain(), 1e-12)
         # one assignment, so the audio thread never sees half an update
-        self._loop_now = (loop.taps[::-1].copy(), loop.offset)
+        self._loop_now = (loop.taps[::-1] / g, loop.offset, g)
 
     def set_trim(self, k: int) -> None:
         """Assume `k` timing steps (0.1 ms each) more (+) or less (-) latency."""
@@ -318,7 +322,7 @@ class PredictiveCanceller:
         self._xh.extend(x)
 
         # 2. reference as it will arrive at the ear through the loop
-        h_rev, d = self._loop_now
+        h_rev, d, loop_gain = self._loop_now
         m = len(h_rev)
         seg = self._xh.last(m + c - 1, skip=d)
         self._xfh.extend(np.correlate(seg, h_rev, mode="valid"))
@@ -356,6 +360,7 @@ class PredictiveCanceller:
                 w *= keep
                 w -= (mu * (x[j] + s_j) / (xfv @ xfv + eps)) * xfv
             y[j] = w @ x_buf[xa + j : xa + j + L]
+        y /= loop_gain
 
         # 5. confidence: scale the anti-noise by how well it has matched the
         #    noise lately (1 = perfectly, 0 = not at all).  For unpredictable

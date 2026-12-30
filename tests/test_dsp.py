@@ -198,3 +198,17 @@ def test_latency_probe_finds_the_round_trip_even_from_a_faint_pick_up():
 def test_latency_probe_reports_low_confidence_when_nothing_is_heard():
     _, confidence = _run_probe(20.0, gain=0.0, noise=0.001)
     assert confidence < 16
+
+
+def test_quiet_headphone_and_quiet_room_still_cancel():
+    # As measured on a real headset: the room at about -70 dBFS at the
+    # microphone and a loop gain of 0.015.  The predictor must not depend on
+    # either being close to 1.
+    delay, gain = 43, 0.015
+    x = tone([150, 290], 12.0, amp=3e-4)
+    canc = PredictiveCanceller(PathModel.pure_delay(delay, gain), fs_d=FS_D, guard_db=0, max_out=1.0)
+    y = np.concatenate([canc.process(x[i : i + 4]) for i in range(0, len(x), 4)])
+    ear = x.copy()
+    ear[delay:] += gain * y[:-delay]
+    tail = slice(int(8 * FS_D), None)
+    assert rms(ear[tail]) < 0.1 * rms(x[tail])
