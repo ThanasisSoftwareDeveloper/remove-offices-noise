@@ -164,7 +164,7 @@ stops, the noise sinks to a whisper.
   programs keep playing on the headset, and no calibration is needed.
 - Your own voice is ignored: sound that jumps 15 dB above the room does not
   pull the noise up (`--guard-db`).
-- The noise never exceeds `--ceiling` (−26 dBFS by default).
+- The noise never exceeds `--ceiling` (−20 dBFS by default).
 
 | Key | What it does |
 |---|---|

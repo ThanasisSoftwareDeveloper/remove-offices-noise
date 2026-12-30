@@ -449,8 +449,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="noise level in dB above the room at the microphone (default 26, or as saved)")
     p.add_argument("--tilt", type=float,
                    help="colour in dB per octave, negative = darker (default -3, or as saved)")
-    p.add_argument("--ceiling", type=float, default=-26.0,
-                   help="the noise never gets louder than this many dBFS (default -26)")
+    p.add_argument("--ceiling", type=float, default=-20.0,
+                   help="the noise never gets louder than this many dBFS (default -20)")
     p.add_argument("--guard-db", type=float, default=15.0,
                    help="ignore sound that jumps up by this many dB, such as your own voice (0 = off)")
     p.add_argument("--exclusive", action="store_true",
