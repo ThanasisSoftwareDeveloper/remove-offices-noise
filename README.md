@@ -144,6 +144,9 @@ shared/exclusive mode needs a new one.
 
 ## If it does not cancel enough
 
+- **Hands-free level test:** `run --demo` learns for 20 seconds, then steps the
+  anti-noise level from −12 to +12 dB by itself, 8 seconds on and 4 off at each
+  step, so you can hear at which level (if any) the music changes.
 - **Level and timing by ear:** with music playing, press `+` `-` and `[` `]`
   until it sounds quietest, then `s`. If the microphone could not go right
   inside the ear cushion during calibration, the calibrated level is too loud:

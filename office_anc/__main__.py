@@ -178,6 +178,8 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
 
 
 GAIN_STEP = 10 ** (1 / 20)  # the + / - keys move the anti-noise level by 1 dB
+DEMO_LEVELS = (-12, -6, 0, 6, 12)  # dB, for run --demo
+DEMO_LEARN, DEMO_ON, DEMO_OFF = 20.0, 8.0, 4.0  # seconds
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -249,9 +251,24 @@ def cmd_run(args: argparse.Namespace) -> int:
               "       [ / ] = timing   r = restart   s = save   q = quit\n")
         t_status = 0.0
         t_end = time.time() + args.seconds if args.seconds else None
+        # --demo: no keys needed.  Learn quietly, then step the anti-noise level
+        # up, each step a few seconds on and a few seconds off for comparison.
+        demo = []
+        if args.demo:
+            canc.enabled = False
+            t = time.time() + DEMO_LEARN
+            print(f"Demo: learning the room for {DEMO_LEARN:.0f} s without playing anything...")
+            for level_db in DEMO_LEVELS:
+                demo += [(t, level_db, True), (t + DEMO_ON, level_db, False)]
+                t += DEMO_ON + DEMO_OFF
+            t_end = t
         try:
             while t_end is None or time.time() < t_end:
                 engine.check()
+                while demo and time.time() >= demo[0][0]:
+                    _, level_db, on = demo.pop(0)
+                    canc.gain, canc.enabled = 10 ** (level_db / 20), on
+                    print(f"{chr(10) if live else ''}>>> anti-noise {'ON  at ' + format(level_db, '+d') + ' dB' if on else 'OFF'}")
                 while msvcrt and live and msvcrt.kbhit():
                     key = msvcrt.getwch()
                     if key in ("q", "Q", "\x1b"):
@@ -340,6 +357,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="voice guard: pause when the sound jumps up by this many dB (0 = off)")
     p.add_argument("--max-out", type=float, default=0.5, help="output ceiling, 0..1")
     p.add_argument("--seconds", type=float, default=0.0, help="stop by itself after this long")
+    p.add_argument("--demo", action="store_true",
+                   help="no keys: step the anti-noise level up by itself, on and off, for 80 s")
     p.add_argument("--no-latency-test", action="store_true",
                    help="do not measure the latency at start-up (no hiss)")
     p.add_argument("--loop-from-worn", type=float, default=0.0, metavar="RATIO",
