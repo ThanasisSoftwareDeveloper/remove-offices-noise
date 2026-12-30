@@ -1,0 +1,440 @@
+"""Core signal processing: band-limited predictive anti-noise.
+
+Everything here is pure numpy/scipy and independent of the sound card, so the
+same code runs in the real-time engine, in the calibration and in the offline
+simulation.
+
+Signal flow (one audio block):
+
+    mic (fs) -> Decimator -> x_d (fs_d ~ 2 kHz, 40-400 Hz band)
+             -> PredictiveCanceller -> y_d
+             -> Interpolator -> headphones (fs)
+
+Why prediction: a PC sound card needs several milliseconds to get a sample
+from the microphone to the headphones, while the sound itself needs only a
+fraction of a millisecond to travel from the microphone to the ear.  Simply
+inverting the microphone signal would therefore arrive late and be heard as an
+echo.  Instead the canceller learns, continuously, a filter that predicts what
+the music will be `latency` milliseconds from now and plays the inverse of
+that prediction.  Sustained bass notes and chords are predictable, speech is
+much less so, which is why speech is left mostly untouched.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy import signal
+
+
+# --------------------------------------------------------------------------
+# Rate conversion
+# --------------------------------------------------------------------------
+
+
+def _lowpass(fs: float, decim: int, f_hi: float) -> np.ndarray:
+    fs_d = fs / decim
+    fc = min(1.6 * f_hi, 0.4 * fs_d)
+    return signal.butter(6, fc, fs=fs, output="sos")
+
+
+class Decimator:
+    """Sound card rate -> processing rate, limited to the cancellation band."""
+
+    def __init__(self, fs: float, decim: int, f_lo: float, f_hi: float, hi_order: int = 4):
+        self.decim = int(decim)
+        self._aa = _lowpass(fs, self.decim, f_hi)
+        self._aa_zi = np.zeros((self._aa.shape[0], 2))
+        fs_d = fs / self.decim
+        self._bp = np.vstack([
+            signal.butter(2, f_lo, btype="highpass", fs=fs_d, output="sos"),
+            signal.butter(hi_order, f_hi, btype="lowpass", fs=fs_d, output="sos"),
+        ])
+        self._bp_zi = np.zeros((self._bp.shape[0], 2))
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        if len(x) % self.decim:
+            raise ValueError("block length must be a multiple of the decimation")
+        y, self._aa_zi = signal.sosfilt(self._aa, x, zi=self._aa_zi)
+        out, self._bp_zi = signal.sosfilt(
+            self._bp, y[self.decim - 1 :: self.decim], zi=self._bp_zi
+        )
+        return out
+
+
+class Interpolator:
+    """Processing rate -> sound card rate."""
+
+    def __init__(self, fs: float, decim: int, f_hi: float):
+        self.decim = int(decim)
+        self._lp = _lowpass(fs, self.decim, f_hi)
+        self._zi = np.zeros((self._lp.shape[0], 2))
+
+    def process(self, y_d: np.ndarray) -> np.ndarray:
+        up = np.zeros(len(y_d) * self.decim)
+        up[:: self.decim] = y_d * self.decim
+        out, self._zi = signal.sosfilt(self._lp, up, zi=self._zi)
+        return out
+
+
+# --------------------------------------------------------------------------
+# Measured paths
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class PathModel:
+    """Impulse response at the processing rate, stored as delay + short FIR.
+
+    out[n] = sum_k taps[k] * in[n - offset - k]
+    """
+
+    offset: int
+    taps: np.ndarray
+
+    def shifted(self, k: int) -> "PathModel":
+        return PathModel(max(0, self.offset + int(k)), self.taps)
+
+    def delay_samples(self) -> int:
+        return self.offset + int(np.argmax(np.abs(self.taps)))
+
+    def gain(self) -> float:
+        return float(np.sqrt(np.sum(self.taps**2)))
+
+    def apply(self, x: np.ndarray) -> np.ndarray:
+        """Offline (whole-signal) filtering, used by tests and the simulation."""
+        full = np.concatenate([np.zeros(self.offset), self.taps])
+        return signal.lfilter(full, [1.0], x)
+
+    def to_dict(self) -> dict:
+        return {"offset": int(self.offset), "taps": [float(v) for v in self.taps]}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "PathModel":
+        return cls(int(d["offset"]), np.asarray(d["taps"], dtype=float))
+
+    @classmethod
+    def pure_delay(cls, samples: int, gain: float = 1.0) -> "PathModel":
+        return cls(int(samples), np.array([float(gain)]))
+
+
+class _History:
+    """Append-only sample history with cheap contiguous look-back views."""
+
+    def __init__(self, lookback: int, chunk: int = 2048):
+        self.n = int(lookback)
+        self.chunk = int(chunk)
+        self.buf = np.zeros(self.n + self.chunk)
+        self.p = self.n
+
+    def extend(self, v: np.ndarray) -> None:
+        k = len(v)
+        if self.p + k > len(self.buf):
+            self.buf[: self.n] = self.buf[self.p - self.n : self.p]
+            self.p = self.n
+        self.buf[self.p : self.p + k] = v
+        self.p += k
+
+    def last(self, k: int, skip: int = 0) -> np.ndarray:
+        """The k samples that end `skip` samples before the newest, oldest first."""
+        end = self.p - skip
+        return self.buf[end - k : end]
+
+
+# --------------------------------------------------------------------------
+# The canceller
+# --------------------------------------------------------------------------
+
+
+class PredictiveCanceller:
+    """Adaptive predictor that produces the anti-noise signal.
+
+    `loop` is the measured path from this object's output back to the
+    microphone *held at the ear* (sound card latency + headphone + mic).
+    The filter W is adapted so that  x[n] + (loop * W * x)[n]  is as small as
+    possible, i.e. so that what the headphone will deliver cancels what the
+    microphone hears.  Because x is known, the error can be computed entirely
+    in software ("modified filtered-x NLMS"): no microphone inside the ear
+    cup is needed while running.
+
+    `feedback` is the same path measured with the headset worn normally.  It
+    is used to subtract our own anti-noise from the microphone signal, so the
+    system cannot start to howl.
+    """
+
+    MAX_TRIM = 64
+
+    def __init__(
+        self,
+        loop: PathModel,
+        feedback: PathModel | None = None,
+        *,
+        fs_d: float = 2000.0,
+        taps: int = 64,
+        mu: float = 0.05,
+        leak: float = 1e-3,
+        gain: float = 1.0,
+        max_out: float = 0.5,
+        noise_floor: float = 5e-5,
+        guard_db: float = 18.0,
+    ):
+        self.fs_d = float(fs_d)
+        self.L = int(taps)
+        self.mu = float(mu)
+        self.leak = float(leak)
+        self.gain = float(gain)
+        self.max_out = float(max_out)
+        self.noise_floor = float(noise_floor)
+        self.guard_ratio = 10 ** (guard_db / 20) if guard_db > 0 else 0.0
+        self.enabled = True
+        self.adapt = True
+
+        self._base_loop = loop
+        self.trim = 0
+        self._set_loop(loop)
+
+        self._fb = None
+        if feedback is not None and feedback.gain() > 0:
+            if feedback.offset == 0:  # y[n] is not known yet when x[n] arrives
+                feedback = PathModel(1, feedback.taps[1:])
+            if len(feedback.taps):
+                self._fb = feedback
+                self._fb_rev = feedback.taps[::-1].copy()
+
+        need_x = max(self.L, loop.offset + self.MAX_TRIM + len(loop.taps))
+        self._xh = _History(need_x + 2048)
+        self._xfh = _History(self.L + 2048)
+        need_y = (self._fb.offset + len(self._fb.taps)) if self._fb else 1
+        self._yh = _History(need_y + 2048)
+
+        self.w = np.zeros(self.L)
+        self._rate_cache: dict[int, tuple] = {}
+        self._eps = self.L * self.noise_floor**2
+
+        # voice guard / watchdog state
+        self._bg = 0.0  # background power
+        self._p_fast = 0.0
+        self._warm = 0.0
+        self._hold = 0.0
+        self._duck = 1.0
+        self._clip_run = 0
+        self._c_xs = 0.0
+        self._c_ss = 0.0
+        self.confidence = 0.0
+        self.trips = 0
+        self.guard_active = False
+
+        # meters (smoothed powers)
+        self.p_in = 0.0
+        self.p_err = 0.0
+        self.p_out = 0.0
+
+    # -- configuration ------------------------------------------------------
+
+    def _set_loop(self, loop: PathModel) -> None:
+        self._loop = loop
+        self._h_rev = loop.taps[::-1].copy()
+
+    def set_trim(self, k: int) -> None:
+        """Assume `k` processing-rate samples more (+) or less (-) latency."""
+        k = int(np.clip(k, -self.MAX_TRIM, self.MAX_TRIM))
+        self.trim = k
+        self._set_loop(self._base_loop.shifted(k))
+
+    def reset(self) -> None:
+        self.w[:] = 0.0
+        self._clip_run = 0
+        self._c_xs = self._c_ss = 0.0
+
+    # -- meters ---------------------------------------------------------------
+
+    @staticmethod
+    def _db(p: float) -> float:
+        return 10 * np.log10(max(p, 1e-20))
+
+    @property
+    def in_db(self) -> float:
+        return self._db(self.p_in)
+
+    @property
+    def out_db(self) -> float:
+        return self._db(self.p_out)
+
+    @property
+    def predicted_reduction_db(self) -> float:
+        """Reduction the model expects at the ear (negative = quieter)."""
+        if self.p_in <= 0:
+            return 0.0
+        return self._db(self.p_err / self.p_in)
+
+    # -- processing -----------------------------------------------------------
+
+    def process(self, x_raw: np.ndarray) -> np.ndarray:
+        out = np.empty(len(x_raw))
+        step = 1024
+        if self._fb is not None:
+            step = min(step, self._fb.offset)
+        for s in range(0, len(x_raw), step):
+            out[s : s + step] = self._chunk(x_raw[s : s + step])
+        return out
+
+    def _rates(self, c: int) -> tuple[float, ...]:
+        """Per-chunk smoothing coefficients, cached by chunk length."""
+        r = self._rate_cache.get(c)
+        if r is None:
+            dt = c / self.fs_d
+            r = (dt,) + tuple(1 - np.exp(-dt / tau) for tau in (0.03, 120.0, 1.0, 0.02, 0.5, 0.2))
+            self._rate_cache[c] = r
+        return r
+
+    def _chunk(self, x_raw: np.ndarray) -> np.ndarray:
+        c = len(x_raw)
+        dt, a_fast, a_up, a_down, a_duck, a_meter, a_conf = self._rates(c)
+        L = self.L
+
+        # 1. remove our own anti-noise that leaked into the microphone
+        if self._fb is not None:
+            m, d = len(self._fb_rev), self._fb.offset
+            seg = self._yh.last(m + c - 1, skip=d - c)
+            x = x_raw - np.correlate(seg, self._fb_rev, mode="valid")
+        else:
+            x = np.asarray(x_raw, dtype=float)
+        self._xh.extend(x)
+
+        # 2. reference as it will arrive at the ear through the loop
+        m, d = len(self._h_rev), self._loop.offset
+        seg = self._xh.last(m + c - 1, skip=d)
+        self._xfh.extend(np.correlate(seg, self._h_rev, mode="valid"))
+
+        # 3. voice guard: a sudden, much louder signal is the wearer talking.
+        #    Compare a 30 ms power envelope with a slowly rising background.
+        power = float(x @ x) / c
+        self._p_fast += a_fast * (power - self._p_fast)
+        if self._warm < 0.5:  # start-up: just learn the background
+            self._warm += dt
+            self._bg += (dt / self._warm) * (power - self._bg)
+        else:
+            self._bg += (a_up if self._p_fast > self._bg else a_down) * (self._p_fast - self._bg)
+            floor = self.noise_floor**2
+            if self.guard_ratio and self._p_fast > self.guard_ratio**2 * max(self._bg, floor):
+                self._hold = 0.15
+            elif self._hold > 0:
+                self._hold = max(0.0, self._hold - dt)
+        self.guard_active = self._hold > 0
+        adapting = self.adapt and not self.guard_active
+
+        # 4. adapt and produce the output, sample by sample
+        w, mu, eps = self.w, self.mu, self._eps
+        xf_buf, x_buf = self._xfh.buf, self._xh.buf
+        fa = self._xfh.p - c - L + 1  # start of the window for the first sample
+        xa = self._xh.p - c - L + 1
+        y = np.empty(c)
+        s_virtual = np.empty(c)  # anti-noise as the model says it reaches the ear
+        keep = 1.0 - mu * self.leak
+        for j in range(c):
+            xfv = xf_buf[fa + j : fa + j + L]
+            s_j = w @ xfv
+            s_virtual[j] = s_j
+            if adapting:
+                w *= keep
+                w -= (mu * (x[j] + s_j) / (xfv @ xfv + eps)) * xfv
+            y[j] = w @ x_buf[xa + j : xa + j + L]
+
+        # 5. confidence: scale the anti-noise by how well it has matched the
+        #    noise lately (1 = perfectly, 0 = not at all).  For unpredictable
+        #    sound such as speech this fades the output out instead of adding
+        #    garbage; for steady sound it stays at 1.
+        p_xx = float(x @ x) / c
+        p_xs = float(x @ s_virtual) / c
+        p_ss = float(s_virtual @ s_virtual) / c
+        self._c_xs += a_conf * (p_xs - self._c_xs)
+        self._c_ss += a_conf * (p_ss - self._c_ss)
+        conf = min(1.0, max(0.0, -self._c_xs / (self._c_ss + 1e-20)))
+        self.confidence = conf
+
+        # output gain, with a short fade when muting / un-muting
+        target = 0.0 if (self.guard_active or not self.enabled) else 1.0
+        if self._duck == target:
+            y *= self.gain * conf * target
+        else:
+            duck0 = self._duck
+            self._duck += a_duck * (target - self._duck)
+            if abs(self._duck - target) < 1e-3:
+                self._duck = target
+            y *= self.gain * conf * np.linspace(duck0, self._duck, c, endpoint=False)
+
+        # 6. safety: hard ceiling, and a watchdog that restarts a runaway filter
+        peak = float(np.max(np.abs(y)))
+        if peak > self.max_out:
+            np.clip(y, -self.max_out, self.max_out, out=y)
+            self._clip_run += c
+        else:
+            self._clip_run = max(0.0, self._clip_run - 0.25 * c)
+        if self._clip_run > 0.2 * self.fs_d or not np.isfinite(peak):
+            self.reset()
+            self.trips += 1
+            y[:] = 0.0
+        self._yh.extend(y)
+
+        # 7. meters
+        self.p_in += a_meter * (p_xx - self.p_in)
+        self.p_err += a_meter * (p_xx + 2 * conf * p_xs + conf * conf * p_ss - self.p_err)
+        self.p_out += a_meter * (float(y @ y) / c - self.p_out)
+        return y
+
+
+# --------------------------------------------------------------------------
+# Calibration maths
+# --------------------------------------------------------------------------
+
+
+def make_excitation(
+    fs_d: float, f_lo: float, f_hi: float, n_period: int = 4096,
+    level: float = 0.2, seed: int = 1,
+) -> np.ndarray:
+    """One period of a flat-spectrum, random-phase test signal in the band."""
+    rng = np.random.default_rng(seed)
+    freqs = np.fft.rfftfreq(n_period, 1 / fs_d)
+    band = (freqs >= f_lo) & (freqs <= f_hi)
+    spec = np.zeros(len(freqs), dtype=complex)
+    spec[band] = np.exp(2j * np.pi * rng.random(int(band.sum())))
+    x = np.fft.irfft(spec, n_period)
+    return x * (level / np.max(np.abs(x)))
+
+
+def estimate_path(
+    exc: np.ndarray, rec: np.ndarray, *, pre: int = 8, post: int = 100,
+    ridge: float = 1e-3,
+) -> tuple[PathModel, float]:
+    """Fit a PathModel to one steady-state period of excitation/response.
+
+    Returns the model and its quality: the fraction (0..1) of the recorded
+    energy that the model explains.  Low quality means the test signal was
+    too quiet compared with the room, or the wrong devices are selected.
+    """
+    n = len(exc)
+    E, R = np.fft.rfft(exc), np.fft.rfft(rec)
+    xcorr = np.fft.irfft(R * np.conj(E), n)
+    acorr = np.fft.irfft(np.abs(E) ** 2, n)
+    peak = int(np.argmax(np.abs(signal.hilbert(xcorr))[: n // 2]))
+    offset = max(0, peak - pre)
+    m = pre + post
+    idx = np.abs(np.subtract.outer(np.arange(m), np.arange(m)))
+    A = acorr[idx] + ridge * acorr[0] * np.eye(m)
+    taps = np.linalg.solve(A, xcorr[offset : offset + m])
+
+    full = np.zeros(n)
+    full[offset : offset + m] = taps
+    pred = np.fft.irfft(np.fft.rfft(full) * E, n)
+    total = float(rec @ rec)
+    quality = 0.0 if total <= 0 else max(0.0, 1.0 - float(np.sum((rec - pred) ** 2)) / total)
+    return PathModel(offset, taps), quality
+
+
+def average_periods(rec: np.ndarray, n_period: int, skip: int = 1) -> np.ndarray:
+    """Average the steady-state periods of a recording of a periodic signal."""
+    k = len(rec) // n_period
+    if k <= skip:
+        raise ValueError("recording too short")
+    return rec[skip * n_period : k * n_period].reshape(k - skip, n_period).mean(axis=0)

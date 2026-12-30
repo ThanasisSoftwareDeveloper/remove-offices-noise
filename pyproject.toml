@@ -1,0 +1,17 @@
+[project]
+name = "office-anc"
+version = "0.1.0"
+description = "Predictive active noise cancelling of background office music with an ordinary headset"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["numpy>=1.26", "scipy>=1.11", "sounddevice>=0.4.6"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools]
+packages = ["office_anc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

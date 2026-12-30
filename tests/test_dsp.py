@@ -1,0 +1,127 @@
+import numpy as np
+
+from office_anc.config import Config
+from office_anc.dsp import (
+    Decimator,
+    Interpolator,
+    PathModel,
+    PredictiveCanceller,
+    average_periods,
+    estimate_path,
+    make_excitation,
+)
+from office_anc.simulate import simulate, synth_speech
+
+FS, DECIM, FS_D = 48000, 24, 2000.0
+
+
+def rms(x):
+    return float(np.sqrt(np.mean(np.square(x))))
+
+
+def tone(freqs, seconds, fs=FS_D, amp=0.05):
+    t = np.arange(int(seconds * fs)) / fs
+    return sum(amp * np.sin(2 * np.pi * f * t + i) for i, f in enumerate(freqs))
+
+
+def test_rate_conversion_keeps_in_band_level():
+    x = tone([150], 1.0, fs=FS, amp=0.1)
+    y = Interpolator(FS, DECIM, 400).process(Decimator(FS, DECIM, 40, 400).process(x))
+    assert abs(20 * np.log10(rms(y[FS // 2:]) / rms(x[FS // 2:]))) < 1.0
+
+
+def test_rate_conversion_rejects_out_of_band():
+    x = tone([3000], 1.0, fs=FS, amp=0.1)
+    y = Decimator(FS, DECIM, 40, 400).process(x)
+    assert rms(y[len(y) // 2:]) < 1e-4
+
+
+def test_estimate_path_finds_delay_and_gain():
+    true = PathModel(30, np.array([0.5, 0.2, -0.1]))
+    exc = make_excitation(FS_D, 40, 400)
+    rec = true.apply(np.tile(exc, 4))
+    rec += 0.002 * np.random.default_rng(0).standard_normal(len(rec))
+    model, quality = estimate_path(exc, average_periods(rec, len(exc)))
+    assert quality > 0.95
+    assert abs(model.delay_samples() - 30) <= 1
+    probe = tone([90, 210], 2.0)
+    assert rms(model.apply(probe) - true.apply(probe)) < 0.05 * rms(true.apply(probe))
+
+
+def test_canceller_removes_predictable_tones_despite_latency():
+    loop = PathModel(40, np.array([0.8]))  # 20 ms of latency
+    canc = PredictiveCanceller(loop, fs_d=FS_D, guard_db=0)
+    x = tone([70, 110, 240], 12.0)
+    y = np.concatenate([canc.process(x[i:i + 8]) for i in range(0, len(x), 8)])
+    residual = x + loop.apply(y)
+    tail = slice(-int(2 * FS_D), None)
+    assert 20 * np.log10(rms(residual[tail]) / rms(x[tail])) < -25
+    assert canc.predicted_reduction_db < -25
+
+
+def test_feedback_path_is_neutralised():
+    loop = PathModel(40, np.array([0.8]))
+    leak = PathModel(42, np.array([0.3]))
+    canc = PredictiveCanceller(loop, leak, fs_d=FS_D, guard_db=0)
+    x = tone([70, 110], 12.0)
+    y_hist = np.zeros(len(x) + 8)
+    out = np.zeros(len(x))
+    for i in range(0, len(x), 8):  # the microphone also hears our own output
+        mic = x[i:i + 8] + 0.3 * y_hist[i - 42:i - 34] if i >= 48 else x[i:i + 8]
+        out[i:i + 8] = y_hist[i:i + 8] = canc.process(mic)
+    residual = x + loop.apply(out)
+    tail = slice(-int(2 * FS_D), None)
+    assert canc.trips == 0
+    assert 20 * np.log10(rms(residual[tail]) / rms(x[tail])) < -20
+
+
+def test_output_never_exceeds_ceiling():
+    canc = PredictiveCanceller(PathModel(10, np.array([0.01])), fs_d=FS_D, max_out=0.25, guard_db=0)
+    x = tone([100], 5.0, amp=0.9)
+    y = canc.process(x)
+    assert np.max(np.abs(y)) <= 0.25 + 1e-12
+    assert np.isfinite(y).all()
+
+
+def test_voice_guard_freezes_and_mutes_on_sudden_loud_input():
+    canc = PredictiveCanceller(PathModel(20, np.array([1.0])), fs_d=FS_D, guard_db=18)
+    quiet = tone([100], 6.0, amp=0.01)
+    for i in range(0, len(quiet), 8):
+        canc.process(quiet[i:i + 8])
+    assert not canc.guard_active
+    w_before = canc.w.copy()
+    loud = tone([140], 0.3, amp=0.5)
+    y = np.concatenate([canc.process(loud[i:i + 8]) for i in range(0, len(loud), 8)])
+    assert canc.guard_active
+    assert np.array_equal(canc.w, w_before)
+    assert rms(y[-100:]) < 1e-3
+
+
+def test_disable_mutes_output():
+    canc = PredictiveCanceller(PathModel(20, np.array([1.0])), fs_d=FS_D, guard_db=0)
+    x = tone([100], 4.0)
+    canc.process(x[:4000])
+    canc.enabled = False
+    y = np.concatenate([canc.process(x[i:i + 8]) for i in range(4000, 8000, 8)])
+    assert rms(y[-200:]) == 0.0
+
+
+def test_simulation_cancels_hum_and_leaves_speech_alone():
+    t = np.arange(FS * 8) / FS
+    hum = 0.1 * np.sin(2 * np.pi * 50 * t) + 0.05 * np.sin(2 * np.pi * 150 * t)
+    r = simulate(hum, FS, latency_ms=20, warmup_s=4)
+    assert min(r["calibration_quality"]) > 0.9
+    assert r["bands"][(40, 120)] < -20 and r["bands"][(120, 250)] < -20
+    r = simulate(synth_speech(FS, 8), FS, latency_ms=20, warmup_s=2)
+    assert abs(r["total"]) < 0.5
+
+
+def test_config_roundtrip(tmp_path):
+    cfg = Config(input_device="Μικρόφωνο", gain=0.8, trim=-2,
+                 loop=PathModel(12, np.array([0.5, 0.1])).to_dict())
+    path = tmp_path / "c.json"
+    cfg.save(path)
+    back = Config.load(path)
+    assert back == cfg
+    assert back.loop_model().offset == 12
+    assert Config.load(tmp_path / "missing.json") == Config()
