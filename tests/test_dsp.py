@@ -144,7 +144,8 @@ def test_calibration_waits_until_microphone_is_in_place():
     session = CalibrationSession(FS_D, 40, 400, aim_seconds=30)
     t_end = _run_session(session, lambda t: 0.001 if t < 6 else 0.5, seconds=40)
     assert session.phase == "done"
-    assert t_end > 6 + 1.5 + 0.7 + 5 * 4096 / FS_D - 0.5  # did not start before the move
+    assert t_end > 6 + 1.0 + 0.7 + 5 * 4096 / FS_D - 0.5  # did not start before the move
+    assert max(session.trace[:4]) < 15 <= session.trace[-1]  # aiming starts 1.3 s in
     model, quality, _ = session.result()
     assert quality > 0.9
     assert abs(model.delay_samples() - 30) <= 1
@@ -155,3 +156,4 @@ def test_calibration_gives_up_if_microphone_never_hears_the_headphone():
     _run_session(session, lambda t: 0.001, seconds=20)
     assert session.phase == "failed"
     assert session.best < 15 * session.base
+    assert len(session.trace) == 5

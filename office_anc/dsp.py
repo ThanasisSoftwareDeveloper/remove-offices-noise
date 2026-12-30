@@ -462,7 +462,8 @@ class CalibrationSession:
         self.aim_ratio = 10 ** (aim_db / 10)
         self.phase = "baseline" if aim_seconds > 0 else "measure"
         self.base = 0.0  # in-band room power before the test signal
-        self.best = 0.0  # strongest steady pick-up seen while aiming
+        self.best = 0.0  # strongest pick-up seen while aiming
+        self.trace: list[int] = []  # pick-up in dB above the room, once a second
         self._t = 0  # samples spent in the current phase
         self._p = 0.0
         self._run = 0
@@ -497,17 +498,19 @@ class CalibrationSession:
             self._t += k
             if self._t > 0.6 * self.fs_d:
                 self.best = max(self.best, self._p)
+            if self._t >= (len(self.trace) + 1) * self.fs_d:  # once a second
+                self.trace.append(round(10 * np.log10(max(self._p, 1e-20) / self.base)))
             if self._p > self.aim_ratio * self.base:
                 if self._run == 0:
                     self._run_min = self._run_max = self._p
                 self._run += k
                 self._run_min = min(self._run_min, self._p)
                 self._run_max = max(self._run_max, self._p)
-                if self._run_max > 4 * self._run_min:  # handling noise, not a steady signal
+                if self._run_max > 10 * self._run_min:  # handling noise, not a steady signal
                     self._run = 0
             else:
                 self._run = 0
-            if self._run >= 1.5 * self.fs_d:
+            if self._run >= 1.0 * self.fs_d:
                 self._enter("pause")
             elif self._t >= self.aim_samples:
                 self._enter("failed")

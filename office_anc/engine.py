@@ -164,9 +164,10 @@ def measure_path(cfg: Config, *, periods: int = 5, level: float = 0.2,
             time.sleep(0.05)
     if session.phase == "failed":
         gain_db = 10 * np.log10(max(session.best, 1e-20) / session.base)
+        trace = " ".join(f"{v:+d}" for v in session.trace)
         raise RuntimeError(
-            f"Το μικρόφωνο δεν βρέθηκε αρκετά κοντά στο ακουστικό μέσα σε {aim_seconds:.0f} s. "
-            f"Το δυνατότερο σταθερό σήμα ήταν {gain_db:+.0f} dB πάνω από τον θόρυβο του χώρου "
-            "(χρειάζονται +15 dB). Δεν αποθηκεύτηκε τίποτα.")
+            f"Το μικρόφωνο δεν άκουσε σταθερά το ακουστικό μέσα σε {aim_seconds:.0f} s "
+            f"(χρειάζονται +15 dB πάνω από τον θόρυβο του χώρου για 1 s· μέγιστο {gain_db:+.0f} dB). "
+            f"Δεν αποθηκεύτηκε τίποτα.\nΣτάθμη ανά δευτερόλεπτο (dB πάνω από τον χώρο): {trace}")
     model, quality, level_db = session.result()
     return model, quality, level_db, engine.xruns, session
