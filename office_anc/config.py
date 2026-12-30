@@ -35,6 +35,8 @@ class Config:
     feedback_latency: float | None = None
     mic_distance_cm: float = 10.0  # ear cup to microphone when worn
     last_latency: float | None = None  # last round trip `run` measured, as a fallback
+    mask_level_db: float = 26.0  # masking noise re. the room at the microphone
+    mask_tilt_db: float = -3.0  # dB per octave, negative = darker
 
     @property
     def fs_d(self) -> float:

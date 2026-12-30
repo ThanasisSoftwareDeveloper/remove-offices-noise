@@ -5,6 +5,10 @@ PC headset. The program listens to the room through the headset microphone and
 plays the **opposite sound** (anti-noise) in the headphones, so the music gets
 weaker at the ear. Speech is left alone on purpose.
 
+Cancelling only reaches the low notes. For everything else there is a second
+mode, **masking**: a soft noise in the colour of the music that follows its
+loudness and hides it.
+
 Windows, Python 3.10+.
 
 ## How it works
@@ -144,6 +148,35 @@ Settings and calibrations are stored in `anc_config.json`. A calibration stays
 valid when you change the block size; a different device, sample rate or
 shared/exclusive mode needs a new one.
 
+## Masking mode
+
+```powershell
+python -m office_anc mask
+```
+
+The microphone signal is analysed in half-octave bands from 125 Hz to 8 kHz.
+The headphones play a noise with the same long-term spectrum as the room,
+a set number of dB louder than the room is at the microphone, and it follows
+the room up (in under a second) and down (in a few seconds). When the music
+stops, the noise sinks to a whisper.
+
+- Timing does not matter here, so it runs through the Windows mixer: other
+  programs keep playing on the headset, and no calibration is needed.
+- Your own voice is ignored: sound that jumps 15 dB above the room does not
+  pull the noise up (`--guard-db`).
+- The noise never exceeds `--ceiling` (−26 dBFS by default).
+
+| Key | What it does |
+|---|---|
+| space | on/off, to compare |
+| `+` / `-` | noise level, 1 dB a step |
+| `[` / `]` | darker / brighter noise, 1 dB per octave a step |
+| `s` | save level and colour |
+| `q` | quit |
+
+Without the keyboard: `mask --level 30 --tilt -4`. Raise the level until the
+music is no longer recognisable, and no further.
+
 ## If it does not cancel enough
 
 - **Hands-free level test:** `run --demo` learns for 20 seconds, then steps the
@@ -159,6 +192,8 @@ shared/exclusive mode needs a new one.
   playing, but at around 120 ms only steady hums can be cancelled.
 - **If exclusive mode does not open:** close whatever else is playing or
   recording on the headset (calls, music, browser tabs).
+- **If the music is mostly above 400 Hz** (small speakers, radio): cancelling
+  cannot reach it. Use the masking mode.
 - **If the microphone cannot reach the headphone at all:** do only
   `calibrate worn` and use `run --loop-from-worn 10`, setting the level by ear.
 - **If it cuts out when you talk**, or you do not want the voice guard:
@@ -174,7 +209,7 @@ Always start with a low Windows volume.
 
 | File | Contents |
 |---|---|
-| `office_anc/dsp.py` | rate conversion, predictor/canceller, calibration and latency maths |
+| `office_anc/dsp.py` | rate conversion, predictor/canceller, calibration and latency maths, masker |
 | `office_anc/engine.py` | real-time audio stream (PortAudio / WASAPI) |
 | `office_anc/simulate.py` | simulation without a sound card, synthetic music and speech |
 | `office_anc/config.py` | settings and stored calibrations |

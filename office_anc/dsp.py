@@ -637,3 +637,146 @@ class LatencyProbe:
         avg = average_periods(self.rec, self.n_period, skip=1)
         delay, psr = probe_delay(self.exc, avg, self.fs)
         return 1e3 * delay / self.fs, psr
+
+
+# --------------------------------------------------------------------------
+# Masking
+# --------------------------------------------------------------------------
+
+
+class Masker:
+    """Covers the room's sound with a noise of the same colour and loudness.
+
+    Where cancelling cannot reach (everything above a few hundred Hz), the
+    music can still be made inaudible by hiding it: the microphone signal is
+    analysed in half-octave bands, and a noise with the same long-term
+    spectrum is played, `level_db` louder than the room is at the microphone
+    and following how loud the room is from second to second.  Timing does
+    not matter here, so it works at any latency.
+
+    Full sample rate, sample-in / sample-out like the other sessions.
+    """
+
+    MAX_LEVEL_DB = 40.0  # more could start to feed on its own leak
+
+    def __init__(self, fs: float, *, level_db: float = 26.0, tilt_db: float = -3.0,
+                 f_lo: float = 125.0, f_hi: float = 8000.0, n_fft: int = 2048,
+                 ceiling_db: float = -26.0, guard_db: float = 15.0, seed: int = 0):
+        self.fs = float(fs)
+        self.n = int(n_fft)
+        self.hop = self.n // 2
+        self.level_db = float(level_db)  # noise out re. room at the microphone
+        self.tilt_db = float(tilt_db)  # dB per octave: negative = darker noise
+        self.ceiling = 10 ** (ceiling_db / 10)  # highest output power
+        self.guard = 10 ** (guard_db / 10) if guard_db > 0 else 0.0
+        self.enabled = True
+        self.voice = False
+
+        freqs = np.fft.rfftfreq(self.n, 1 / self.fs)
+        f_hi = min(f_hi, 0.45 * self.fs)
+        n_bands = max(1, int(round(2 * np.log2(f_hi / f_lo))))
+        edges = f_lo * (f_hi / f_lo) ** (np.arange(n_bands + 1) / n_bands)
+        band = np.searchsorted(edges, freqs, side="right") - 1
+        self._used = (freqs >= edges[0]) & (freqs < edges[-1])
+        self._band = band[self._used]
+        self._bins = np.maximum(np.bincount(self._band, minlength=n_bands), 1)
+        self._log_f = np.log(freqs[self._used])
+        self._log_c = np.log(np.sqrt(edges[:-1] * edges[1:]))
+        self._octaves = (self._log_c - np.log(1000.0)) / np.log(2.0)
+        self._win_in = np.hanning(self.n + 1)[:-1]
+        self._norm_in = 2.0 / (self.n * float(np.sum(self._win_in**2)))
+        self._win_out = np.sin(np.pi * (np.arange(self.n) + 0.5) / self.n)
+
+        dt = self.hop / self.fs
+        self._dt = dt
+        self._a_shape, self._a_up, self._a_down, self._a_fade = (
+            1 - np.exp(-dt / tau) for tau in (8.0, 0.7, 3.0, 0.25))
+        self.shape = np.zeros(n_bands)  # long-term power of the room per band
+        self.env = 0.0  # short-term total power of the room
+        self.out_power = 0.0
+        self._warm = 0.0
+        self._hold = 0.0
+        self._held_for = 0.0
+        self._fade = 0.0
+        self._rng = np.random.default_rng(seed)
+        self._x = np.zeros(0)
+        self._fifo = np.zeros(0)
+        self._tail = np.zeros(self.hop)
+
+    # -- meters ---------------------------------------------------------------
+
+    @property
+    def in_db(self) -> float:
+        return 10 * np.log10(max(self.env, 1e-20))
+
+    @property
+    def out_db(self) -> float:
+        return 10 * np.log10(max(self.out_power, 1e-20))
+
+    # -- analysis ---------------------------------------------------------------
+
+    def _analyse(self, frame: np.ndarray) -> None:
+        spec = np.fft.rfft(frame * self._win_in)[self._used]
+        p = self._norm_in * np.bincount(self._band, weights=spec.real**2 + spec.imag**2,
+                                        minlength=len(self.shape))
+        total = float(p.sum())
+        dt = self._dt
+        if self._warm < 1.0:  # first second: plain average
+            self._warm += dt
+            a = dt / self._warm
+            self.shape += a * (p - self.shape)
+            self.env += a * (total - self.env)
+            return
+        # The wearer's own voice is far louder at the microphone than the room:
+        # do not let it pull the noise up.  If the "voice" never ends it was
+        # the room getting louder after all.
+        if self.guard and total > self.guard * max(self.env, 1e-14):
+            self._hold = 0.5
+            self._held_for += dt
+            if self._held_for > 5.0:
+                self._hold = self._held_for = 0.0
+        elif self._hold > 0:
+            self._hold = max(0.0, self._hold - dt)
+        else:
+            self._held_for = 0.0
+        self.voice = self._hold > 0
+        if not self.voice:
+            self.shape += self._a_shape * (p - self.shape)
+            # follow the loudness in dB, so that a big drop is followed as
+            # quickly as a small one
+            step = np.log(max(total, 1e-20) / max(self.env, 1e-20))
+            self.env *= float(np.exp((self._a_up if step > 0 else self._a_down) * step))
+
+    # -- synthesis --------------------------------------------------------------
+
+    def _synth(self) -> np.ndarray:
+        """The next `hop` samples of noise."""
+        shape_total = float(self.shape.sum())
+        target = self.env * 10 ** (min(self.level_db, self.MAX_LEVEL_DB) / 10)
+        target = min(target, self.ceiling)
+        self._fade += self._a_fade * ((1.0 if self.enabled and self._warm >= 1.0 else 0.0) - self._fade)
+        self.out_power = target * self._fade**2
+        if shape_total <= 0 or target <= 0 or self._fade < 1e-4:
+            out, self._tail = self._tail, np.zeros(self.hop)
+            return out
+        density = self.shape / self._bins * 10 ** (self.tilt_db * self._octaves / 10)
+        per_bin = np.exp(np.interp(self._log_f, self._log_c, np.log(np.maximum(density, 1e-30))))
+        per_bin *= target / float(per_bin.sum())  # the tilt changes the colour, not the level
+        spec = np.zeros(self.n // 2 + 1, dtype=complex)
+        phase = 2 * np.pi * self._rng.random(len(per_bin))
+        spec[self._used] = np.sqrt(per_bin * self.n**2 / 2) * np.exp(1j * phase)
+        frame = np.fft.irfft(spec, self.n) * self._win_out * self._fade
+        out = self._tail + frame[: self.hop]
+        self._tail = frame[self.hop :]
+        return out
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        k = len(x)
+        self._x = np.concatenate([self._x, x])
+        while len(self._x) >= self.n:
+            self._analyse(self._x[: self.n])
+            self._x = self._x[self.hop :]
+        while len(self._fifo) < k:
+            self._fifo = np.concatenate([self._fifo, self._synth()])
+        y, self._fifo = self._fifo[:k], self._fifo[k:]
+        return np.clip(y, -0.9, 0.9)

@@ -1,4 +1,4 @@
-"""Command line:  python -m office_anc <devices|check|calibrate|run|simulate>"""
+"""Command line:  python -m office_anc <devices|check|calibrate|run|mask|simulate>"""
 
 from __future__ import annotations
 
@@ -65,6 +65,14 @@ def _apply_audio_args(cfg: Config, args: argparse.Namespace) -> Config:
         new.loop_quality = new.feedback_quality = 0.0
         new.loop_latency = new.feedback_latency = None
     return new
+
+
+def _save_fields(path: Path, **fields) -> None:
+    """Update a few stored settings without saving this run's other options."""
+    saved = Config.load(path)
+    for key, value in fields.items():
+        setattr(saved, key, value)
+    saved.save(path)
 
 
 # -- commands ---------------------------------------------------------------
@@ -220,9 +228,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             latency, psr = engine.measure_latency()
             measured = psr >= MIN_PROBE_DB
             if measured:
-                saved = Config.load(args.config)  # remember it, without saving this run's options
-                saved.last_latency = latency
-                saved.save(args.config)
+                _save_fields(args.config, last_latency=latency)
             elif cfg.last_latency is not None:
                 latency = cfg.last_latency
             if measured or cfg.last_latency is not None:
@@ -313,6 +319,70 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_mask(args: argparse.Namespace) -> int:
+    """Hide the room's music under a noise of the same colour and loudness."""
+    from .dsp import Masker
+    from .engine import DuplexEngine
+
+    cfg = Config.load(args.config)
+    # Timing does not matter for masking, so it goes through the Windows mixer
+    # by default and other programs keep playing on the headset.
+    stream = replace(cfg, exclusive=bool(args.exclusive),
+                     block=cfg.decim * max(1, round(10e-3 * cfg.fs / cfg.decim)))
+    if args.input_device is not None:
+        stream.input_device = args.input_device
+    if args.output_device is not None:
+        stream.output_device = args.output_device
+    masker = Masker(
+        cfg.fs,
+        level_db=cfg.mask_level_db if args.level is None else args.level,
+        tilt_db=cfg.mask_tilt_db if args.tilt is None else args.tilt,
+        ceiling_db=args.ceiling, guard_db=args.guard_db)
+    engine = DuplexEngine(stream, lambda x_d: 0.0 * x_d)
+    engine.raw = masker.process
+    live = sys.stdout.isatty()
+
+    with engine:
+        print(engine.describe())
+        print("\nKeys:  space = on/off (compare)   + / - = noise level\n"
+              "       [ / ] = darker / brighter   s = save   q = quit\n")
+        t_status = 0.0
+        t_end = time.time() + args.seconds if args.seconds else None
+        try:
+            while t_end is None or time.time() < t_end:
+                engine.check()
+                while msvcrt and live and msvcrt.kbhit():
+                    key = msvcrt.getwch()
+                    if key in ("q", "Q", "\x1b"):
+                        raise KeyboardInterrupt
+                    if key == " ":
+                        masker.enabled = not masker.enabled
+                    elif key in "+=":
+                        masker.level_db = min(Masker.MAX_LEVEL_DB, masker.level_db + 1)
+                    elif key in "-_":
+                        masker.level_db = max(0.0, masker.level_db - 1)
+                    elif key == "]":
+                        masker.tilt_db = min(6.0, masker.tilt_db + 1)
+                    elif key == "[":
+                        masker.tilt_db = max(-12.0, masker.tilt_db - 1)
+                    elif key in "sS":
+                        _save_fields(args.config, mask_level_db=masker.level_db,
+                                     mask_tilt_db=masker.tilt_db)
+                if time.time() - t_status > (0.25 if live else 2.0):
+                    t_status = time.time()
+                    state = "VOICE" if masker.voice else ("ON " if masker.enabled else "OFF")
+                    print(f"{chr(13) if live else ''}[{state}] room {masker.in_db:6.1f} dB"
+                          f" | noise {masker.out_db:6.1f} dB | level {masker.level_db:+.0f} dB"
+                          f" | colour {masker.tilt_db:+.0f} dB/oct"
+                          f" | CPU {100 * engine.load:3.0f}% | drop-outs {engine.xruns}   ",
+                          end="" if live else "\n", flush=True)
+                time.sleep(0.03)
+        except KeyboardInterrupt:
+            pass
+        print("\nStopped.")
+    return 0
+
+
 def cmd_simulate(args: argparse.Namespace) -> int:
     from .simulate import report
 
@@ -371,6 +441,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--loop-from-worn", type=float, default=0.0, metavar="RATIO",
                    help="if an ear calibration is impossible: loop = leak x RATIO (e.g. 10)")
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("mask", help="hide the music under a noise of the same colour")
+    p.add_argument("--in", dest="input_device", help="microphone (number or part of its name)")
+    p.add_argument("--out", dest="output_device", help="headphones (number or part of their name)")
+    p.add_argument("--level", type=float,
+                   help="noise level in dB above the room at the microphone (default 26, or as saved)")
+    p.add_argument("--tilt", type=float,
+                   help="colour in dB per octave, negative = darker (default -3, or as saved)")
+    p.add_argument("--ceiling", type=float, default=-26.0,
+                   help="the noise never gets louder than this many dBFS (default -26)")
+    p.add_argument("--guard-db", type=float, default=15.0,
+                   help="ignore sound that jumps up by this many dB, such as your own voice (0 = off)")
+    p.add_argument("--exclusive", action="store_true",
+                   help="open the headset in exclusive mode (other programs go silent); not needed")
+    p.add_argument("--seconds", type=float, default=0.0, help="stop by itself after this long")
+    p.set_defaults(func=cmd_mask)
 
     p = sub.add_parser("simulate", help="simulation without a sound card")
     p.add_argument("--latency-ms", type=float, nargs="+", default=[5, 10, 20, 40])

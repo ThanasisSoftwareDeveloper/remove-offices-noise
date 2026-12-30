@@ -6,6 +6,7 @@ from office_anc.dsp import (
     Decimator,
     Interpolator,
     LatencyProbe,
+    Masker,
     PathModel,
     PredictiveCanceller,
     average_periods,
@@ -212,3 +213,57 @@ def test_quiet_headphone_and_quiet_room_still_cancel():
     ear[delay:] += gain * y[:-delay]
     tail = slice(int(8 * FS_D), None)
     assert rms(ear[tail]) < 0.1 * rms(x[tail])
+
+
+def _room(seconds, level=1e-3, seed=5):
+    """Band-limited 'music' at the microphone: energy between 300 and 1200 Hz."""
+    rng = np.random.default_rng(seed)
+    n = int(seconds * FS)
+    spec = np.fft.rfft(rng.standard_normal(n))
+    f = np.fft.rfftfreq(n, 1 / FS)
+    spec[(f < 300) | (f > 1200)] = 0
+    x = np.fft.irfft(spec, n)
+    return x * (level / rms(x))
+
+
+def _mask(masker, x, block=480):
+    return np.concatenate([masker.process(x[i : i + block]) for i in range(0, len(x) - block + 1, block)])
+
+
+def _band_rms(x, lo, hi):
+    spec = np.fft.rfft(x)
+    f = np.fft.rfftfreq(len(x), 1 / FS)
+    spec[(f < lo) | (f > hi)] = 0
+    return rms(np.fft.irfft(spec, len(x)))
+
+
+def test_masker_plays_noise_of_the_rooms_colour_at_the_set_level():
+    x = _room(12.0)
+    y = _mask(Masker(FS, level_db=20.0, tilt_db=0.0), x)
+    tail = slice(6 * FS, len(y))
+    assert abs(20 * np.log10(rms(y[tail]) / rms(x[tail])) - 20.0) < 2.0
+    # the noise sits where the room's sound is, not everywhere
+    assert _band_rms(y[tail], 300, 1200) > 3 * _band_rms(y[tail], 2500, 8000)
+
+
+def test_masker_follows_the_room_down_and_respects_its_ceiling():
+    x = np.concatenate([_room(8.0, 1e-3), _room(10.0, 1e-4, seed=6)])
+    y = _mask(Masker(FS, level_db=20.0), x)
+    loud, quiet = y[5 * FS : 8 * FS], y[15 * FS : 18 * FS]
+    assert 15 < 20 * np.log10(rms(loud) / rms(quiet)) < 25
+
+    y = _mask(Masker(FS, level_db=40.0, ceiling_db=-30.0), _room(8.0, 1e-2))
+    assert 20 * np.log10(rms(y[4 * FS :])) < -29.0
+
+
+def test_masker_ignores_the_wearers_voice_and_can_be_switched_off():
+    x = _room(14.0)
+    x[8 * FS : 10 * FS] += synth_speech(FS, 2.0)[: 2 * FS] * 30  # talking: far louder than the room
+    y = _mask(Masker(FS, level_db=20.0), x)
+    before, after = rms(y[6 * FS : 8 * FS]), rms(y[10 * FS : 12 * FS])
+    assert abs(20 * np.log10(after / before)) < 2.0
+
+    masker = Masker(FS)
+    _mask(masker, _room(4.0))
+    masker.enabled = False
+    assert rms(_mask(masker, _room(5.0))[4 * FS :]) < 1e-6
