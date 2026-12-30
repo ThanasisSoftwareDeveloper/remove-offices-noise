@@ -376,10 +376,11 @@ def _mask(args: argparse.Namespace) -> int:
 
     cfg = Config.load(args.config)
     # Timing does not matter for masking, so it goes through the Windows mixer
-    # by default (other programs keep playing on the headset), with large
-    # buffers so that a busy computer does not make the noise click.
+    # by default (other programs keep playing on the headset), with a second
+    # of sound queued ahead: from a console window in the background Windows
+    # was measured holding the audio thread back for up to 120 ms at a time.
     stream = replace(cfg, exclusive=bool(args.exclusive),
-                     latency=cfg.latency if args.exclusive else 0.2,
+                     latency=cfg.latency if args.exclusive else 1.0,
                      block=cfg.decim * max(1, round(20e-3 * cfg.fs / cfg.decim)))
     if args.input_device is not None:
         stream.input_device = args.input_device
@@ -466,7 +467,7 @@ def _mask(args: argparse.Namespace) -> int:
                         print(f"{chr(10) if live else ''}Room measured at {room_db:.1f} dBFS and saved.")
                         note(f"room measured at {room_db:.1f} dBFS")
                     now = time.time()
-                    if now - t_status > (0.25 if live else 2.0):
+                    if now - t_status > (0.5 if live else 2.0):
                         t_status = now
                         state = ("LISTEN" if masker.learning else "VOICE" if masker.voice
                                  else "ON " if masker.enabled else "OFF")
@@ -494,7 +495,7 @@ def _mask(args: argparse.Namespace) -> int:
                     if (masker.follow or masker.learning) != listening:
                         if listening:
                             break
-                        switch_at = switch_at or now + 1.0
+                        switch_at = switch_at or now + 1.5
                         if now >= switch_at:
                             break
                     time.sleep(0.03)

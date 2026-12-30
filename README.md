@@ -166,8 +166,9 @@ steady. The measurement is saved, so later starts play at once.
   colour. Press `m` (or start with `--relearn`) to measure the room again;
   the noise fades out for about ten seconds while it listens.
 - Timing does not matter here, so it runs through the Windows mixer with
-  large buffers: other programs keep playing on the headset, and no
-  calibration is needed. The microphone is open only while the room is
+  a second of sound queued ahead: other programs keep playing on the
+  headset, no calibration is needed, and a busy computer does not make the
+  noise click. The keys therefore act about a second later. The microphone is open only while the room is
   being measured; the noise itself plays on an output-only stream.
 - A word or a cough during the measurement does not spoil it (it takes the
   median over time).

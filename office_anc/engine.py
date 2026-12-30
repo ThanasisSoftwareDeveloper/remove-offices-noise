@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import time
 from typing import Callable
 
@@ -73,6 +74,46 @@ def resolve_device(spec: str | int | None, kind: str) -> int:
     return hits[0]
 
 
+_responsive = False
+
+
+def keep_responsive() -> bool:
+    """Ask Windows not to slow this process down, once.
+
+    A console program whose window is in the background can be held back for
+    100 ms and more at a time, which is audible as clicks and gaps.  This
+    raises the process priority and opts out of background power throttling.
+    Returns whether Windows accepted it.
+    """
+    global _responsive
+    if _responsive or sys.platform != "win32":
+        return _responsive
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PowerThrottling(ctypes.Structure):
+            _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG),
+                        ("StateMask", wintypes.ULONG)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                                   ctypes.c_void_p, wintypes.DWORD]
+        process = kernel32.GetCurrentProcess()
+        ok = bool(kernel32.SetPriorityClass(process, 0x00000080))  # HIGH_PRIORITY_CLASS
+        # execution speed (1) and timer resolution (4): take control, throttling off
+        for mask in (0x1 | 0x4, 0x1):
+            state = PowerThrottling(1, mask, 0)
+            if kernel32.SetProcessInformation(process, 4, ctypes.byref(state), ctypes.sizeof(state)):
+                break
+        _responsive = ok
+    except Exception:  # an older Windows, or no rights: carry on as before
+        _responsive = False
+    return _responsive
+
+
 class DuplexEngine:
     """Runs `process_d` (processing-rate samples in -> out) on the sound card."""
 
@@ -114,6 +155,7 @@ class DuplexEngine:
         self.load += 0.05 * (used - self.load)
 
     def __enter__(self) -> "DuplexEngine":
+        keep_responsive()
         extra = None
         if "WASAPI" in sd.query_hostapis(sd.query_devices(self.out_idx)["hostapi"])["name"]:
             extra = sd.WasapiSettings(exclusive=self.cfg.exclusive,
@@ -186,8 +228,9 @@ class OutputEngine:
     """Plays what `source(frames)` returns: no microphone, large buffers.
 
     For sound whose timing does not matter.  With nothing to keep in step
-    with, the host picks its own block size and a busy computer has a fifth
-    of a second of slack before the sound would break up.
+    with, the host picks its own block size, and `cfg.latency` seconds of
+    sound are queued ahead, so the computer can be busy for that long before
+    the sound would break up.
     """
 
     def __init__(self, cfg: Config, source: Callable[[int], np.ndarray]):
@@ -219,6 +262,7 @@ class OutputEngine:
         self.load += 0.05 * (used - self.load)
 
     def __enter__(self) -> "OutputEngine":
+        keep_responsive()
         extra = None
         if "WASAPI" in sd.query_hostapis(sd.query_devices(self.out_idx)["hostapi"])["name"]:
             extra = sd.WasapiSettings(exclusive=self.cfg.exclusive,
