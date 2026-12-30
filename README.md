@@ -65,6 +65,7 @@ the reduction is a few dB in the bass. Everything above 400 Hz is unchanged.
 | Whole loop including the program's filters | about 22 ms with 2 ms blocks |
 | Room music at the boom microphone, 40–120 Hz | −97 dBFS (nothing there) |
 | Room music at the boom microphone, 120–400 Hz | about −68 dBFS, close to the microphone's own noise |
+| Leak from the worn headphone back into the microphone, 40–400 Hz | below −58 dB, too faint to measure |
 | Reduction on a 45 s recording of that music, 40–400 Hz, at 22–25 ms | −2.2 to −2.9 dB at best (ear and microphone hearing the same) |
 
 Exclusive mode is what makes the timing workable, so it is the default. The
@@ -112,7 +113,8 @@ python -m office_anc calibrate ear --in LifeChat --out LifeChat
 
 **4. Worn calibration (optional).** Wear the headset normally, microphone in
 its working position, without speaking. It measures how much of the anti-noise
-leaks back into the microphone.
+leaks back into the microphone (about 25 seconds of low hum). If the leak is too
+faint to measure, nothing is stored and no correction is needed.
 
 ```powershell
 python -m office_anc calibrate worn

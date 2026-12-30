@@ -116,6 +116,8 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
 
     cfg = _apply_audio_args(Config.load(args.config), args)
     aim = args.aim if args.aim is not None else (60.0 if args.position == "ear" else 0.0)
+    # worn: the leak is faint and the test sound is in your ears, so measure longer
+    periods = args.periods or (5 if args.position == "ear" else 12)
     if args.position == "ear":
         print("EAR calibration: take the headset off and bring the microphone into the\n"
               "ear cushion of one headphone, where your ear would be.")
@@ -127,7 +129,7 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
               f"PAUSE: the position is good. Hold still for 13 more seconds: 10 of hum and\n"
               f"a short hiss at the end. (Waiting up to {aim:.0f} s for the position.)")
     else:
-        print("You will hear a low hum for about 10 seconds, then a short hiss.")
+        print(f"You will hear a low hum for about {2 * periods:.0f} seconds, then a short hiss.")
     if not args.yes:
         for k in (3, 2, 1):
             print(f"  starting in {k}...", end="\r", flush=True)
@@ -135,7 +137,7 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         print(" " * 30, end="\r")
 
     model, quality, level_db, xruns, session, latency, psr = measure_path(
-        cfg, level=args.level, aim_seconds=aim, on_start=lambda e: print(e.describe(), flush=True))
+        cfg, periods=periods, level=args.level, aim_seconds=aim, on_start=lambda e: print(e.describe(), flush=True))
     if aim:
         import math
         print(f"  position found   : signal {10 * math.log10(session.best / session.base):+.0f} dB "
@@ -160,9 +162,12 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
             print("  Note: through the Windows mixer the latency is so large that only steady\n"
                   "  tones can be cancelled. Without --no-exclusive it drops a lot.")
     else:
-        if quality < 0.1:
+        # A fit to pure room noise already "explains" 15-30% of it, so anything
+        # below 40% is not a leak that can be told apart from the room.
+        if quality < 0.4:
             cfg.feedback, cfg.feedback_quality, cfg.feedback_latency = None, quality, None
-            print("  The leak from the headphone into the microphone is negligible: no correction needed.")
+            print("  The leak from the headphone into the microphone is too faint to measure\n"
+                  "  (weaker than the room): no correction is needed or stored.")
         else:
             cfg.feedback, cfg.feedback_quality = model.to_dict(), quality
             cfg.feedback_latency = latency if timed else None
@@ -343,6 +348,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--aim", type=float, metavar="SECONDS",
                    help="wait until the microphone hears the headphone clearly "
                         "(default 60 for ear, 0 for worn)")
+    p.add_argument("--periods", type=int, help="length of the measurement in 2-second periods "
+                                               "(default 5 for ear, 12 for worn)")
     p.add_argument("--yes", action="store_true", help="no countdown")
     p.add_argument("--force", action="store_true", help="save even a poor measurement")
     p.set_defaults(func=cmd_calibrate)
