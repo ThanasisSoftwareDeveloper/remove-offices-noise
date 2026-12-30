@@ -43,14 +43,14 @@ Negative = quieter.
 
 | Sound | Latency | 40–120 Hz | 120–250 Hz | 250–400 Hz | Total |
 |---|---|---|---|---|---|
-| Steady hum (50 Hz + harmonics) | 5 ms | −47 dB | −33 dB | −26 dB | −39 dB |
-| | 20 ms | −45 dB | −31 dB | −27 dB | −39 dB |
-| | 40 ms | −45 dB | −31 dB | −26 dB | −38 dB |
-| Music (bass, chords, drums, reverb) | 5 ms | −6.0 dB | −4.2 dB | −1.3 dB | −4.0 dB |
-| | 10 ms | −4.6 dB | −3.4 dB | −0.4 dB | −3.2 dB |
-| | 20 ms | −3.8 dB | −3.9 dB | −0.2 dB | −2.8 dB |
-| | 40 ms | −2.8 dB | −2.8 dB | −0.1 dB | −2.1 dB |
-| Speech | 5–40 ms | −0.5 to +1.3 dB | −0.4 to +2.0 dB | −0.6 to +1.1 dB | 0.0 to +0.1 dB |
+| Steady hum (50 Hz + harmonics) | 5 ms | −47 dB | −33 dB | −19 dB | −34 dB |
+| | 20 ms | −45 dB | −31 dB | −20 dB | −35 dB |
+| | 40 ms | −45 dB | −32 dB | −27 dB | −39 dB |
+| Music (bass, chords, drums, reverb) | 5 ms | −4.9 dB | −2.1 dB | −0.7 dB | −3.0 dB |
+| | 10 ms | −3.6 dB | −1.9 dB | −0.1 dB | −2.5 dB |
+| | 20 ms | −3.2 dB | −2.5 dB | −0.3 dB | −2.3 dB |
+| | 40 ms | −2.8 dB | −2.1 dB | −0.3 dB | −2.1 dB |
+| Speech | 5–40 ms | −0.2 to +0.6 dB | −0.3 to +0.9 dB | −0.3 to +0.4 dB | 0.0 dB |
 
 In plain words: steady hums and held notes almost disappear, even at high
 latency. In ordinary music the hits and note changes cannot be predicted, so
@@ -61,11 +61,11 @@ the reduction is a few dB in the bass. Everything above 400 Hz is unchanged.
 | What | Result |
 |---|---|
 | Round trip through the Windows mixer (shared mode) | 122 ms |
-| Round trip in WASAPI exclusive mode, 4 ms blocks | 17–23 ms, different at every start |
-| Whole loop including the program's filters | about 25 ms |
+| Round trip in WASAPI exclusive mode | 19–23 ms with 4 ms blocks, 18–20 ms with 2 ms blocks; different at every start |
+| Whole loop including the program's filters | about 22 ms with 2 ms blocks |
 | Room music at the boom microphone, 40–120 Hz | −97 dBFS (nothing there) |
 | Room music at the boom microphone, 120–400 Hz | about −68 dBFS, close to the microphone's own noise |
-| Reduction the predictor reports on that music | 0 to −3 dB |
+| Reduction on a 45 s recording of that music, 40–400 Hz, at 22–25 ms | −2.2 to −2.9 dB at best (ear and microphone hearing the same) |
 
 Exclusive mode is what makes the timing workable, so it is the default. The
 weak point on this headset is the microphone: it is a close-talk microphone
@@ -130,7 +130,7 @@ While it runs the headset plays no sound from other programs (exclusive mode).
 |---|---|
 | space | on/off, to compare with and without |
 | `+` / `-` | anti-noise level, 1 dB a step |
-| `[` / `]` | timing: earlier / later, 0.5 ms a step |
+| `[` / `]` | timing: earlier / later, 0.1 ms a step |
 | `r` | restart the predictor |
 | `s` | save level and timing |
 | `q` | quit |
@@ -148,8 +148,8 @@ shared/exclusive mode needs a new one.
   until it sounds quietest, then `s`. If the microphone could not go right
   inside the ear cushion during calibration, the calibrated level is too loud:
   start low (`run --gain 0.25`) and raise it.
-- **Smaller blocks:** `--block-ms 2` saves about a millisecond. If the status
-  line shows drop-outs, go back up (`--block-ms 8`).
+- **Drop-outs:** if the status line counts drop-outs, use larger blocks
+  (`--block-ms 4`); it costs one to two milliseconds of latency.
 - **Through the Windows mixer:** `--no-exclusive` lets other programs keep
   playing, but at around 120 ms only steady hums can be cancelled.
 - **If exclusive mode does not open:** close whatever else is playing or

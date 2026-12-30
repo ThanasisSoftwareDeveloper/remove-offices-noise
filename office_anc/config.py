@@ -17,7 +17,7 @@ class Config:
     output_device: str | None = None
     fs: int = 48000
     decim: int = 24
-    block: int = 192
+    block: int = 96
     f_lo: float = 40.0
     f_hi: float = 400.0
     exclusive: bool = True
@@ -34,6 +34,7 @@ class Config:
     loop_latency: float | None = None
     feedback_latency: float | None = None
     mic_distance_cm: float = 10.0  # ear cup to microphone when worn
+    last_latency: float | None = None  # last round trip `run` measured, as a fallback
 
     @property
     def fs_d(self) -> float:

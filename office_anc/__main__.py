@@ -22,7 +22,7 @@ def _audio_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--in", dest="input_device", help="microphone (number or part of its name)")
     p.add_argument("--out", dest="output_device", help="headphones (number or part of their name)")
     p.add_argument("--fs", type=int, help="sample rate (default: the device's own)")
-    p.add_argument("--block-ms", type=float, help="block size in ms (default 4)")
+    p.add_argument("--block-ms", type=float, help="block size in ms (default 2)")
     p.add_argument("--exclusive", action=argparse.BooleanOptionalAction, default=None,
                    help="WASAPI exclusive mode (the default): far lower latency, but while it "
                         "runs the headset plays no sound from other programs. "
@@ -54,7 +54,7 @@ def _apply_audio_args(cfg: Config, args: argparse.Namespace) -> Config:
     if args.block_ms:
         new.block = new.decim * max(1, round(args.block_ms * 1e-3 * new.fs / new.decim))
     elif new.block % new.decim:
-        new.block = new.decim * max(1, round(4e-3 * new.fs / new.decim))
+        new.block = new.decim * max(1, round(2e-3 * new.fs / new.decim))
     if args.exclusive is not None:
         new.exclusive = args.exclusive
     if args.latency is not None:
@@ -201,7 +201,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         cfg.trim = args.trim
 
     silence = lambda x_d: 0.0 * x_d  # noqa: E731 - until the canceller is ready
-    ms_per_step = 1e3 / cfg.fs_d
+    ms_per_step = PredictiveCanceller.TRIM_MS
     live = sys.stdout.isatty()
 
     with DuplexEngine(cfg, silence) as engine:
@@ -211,17 +211,29 @@ def cmd_run(args: argparse.Namespace) -> int:
         if cfg.loop_latency is not None and not args.no_latency_test:
             print("  measuring the latency (short hiss)...", end="", flush=True)
             latency, psr = engine.measure_latency()
-            if psr >= MIN_PROBE_DB:
+            measured = psr >= MIN_PROBE_DB
+            if measured:
+                saved = Config.load(args.config)  # remember it, without saving this run's options
+                saved.last_latency = latency
+                saved.save(args.config)
+            elif cfg.last_latency is not None:
+                latency = cfg.last_latency
+            if measured or cfg.last_latency is not None:
                 acoustic = 1e3 * cfg.mic_distance_cm / 100 / 343.0  # cup -> worn microphone
                 shift = latency - acoustic - cfg.loop_latency
                 loop = loop.delayed(shift * 1e-3 * cfg.fs_d)
                 if feedback is not None and cfg.feedback_latency is not None:
                     feedback = feedback.delayed((latency - cfg.feedback_latency) * 1e-3 * cfg.fs_d)
-                print(f"\r  sound card: {latency:.1f} ms now, {cfg.loop_latency:.1f} ms when calibrated"
-                      f" -> moved by {shift:+.1f} ms      ")
+                print(f"\r  sound card: {latency:.1f} ms {'now' if measured else '(last known)'}, "
+                      f"{cfg.loop_latency:.1f} ms when calibrated -> moved by {shift:+.1f} ms      ")
+                if not measured:
+                    print("  ! The microphone did not hear the hiss, so this is the value from the last\n"
+                          "    run and can be off by 1-2 ms. Start again for an exact timing.")
             else:
-                print("\r  ! The microphone did not hear the hiss: keeping the calibration's timing."
-                      "\n    If the cancelling is poor, adjust with [ ] or start again.")
+                raise RuntimeError(
+                    "The latency could not be measured: the microphone did not hear the hiss.\n"
+                    "Wear the headset normally (or hold the microphone near a headphone), check the\n"
+                    "Windows volume, and start again.")
         elif cfg.loop_latency is None:
             print("  ! Old calibration without a latency reference: the timing can be off by\n"
                   "    1-2 ms. Run again:  python -m office_anc calibrate ear")
@@ -321,8 +333,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("run", help="cancel in real time")
     _audio_args(p)
     p.add_argument("--gain", type=float, help="anti-noise level as a factor (1 = as calibrated)")
-    p.add_argument("--trim", type=int, help="timing correction in steps")
-    p.add_argument("--mu", type=float, default=0.05, help="adaptation speed")
+    p.add_argument("--trim", type=int, help="timing correction in steps of 0.1 ms")
+    p.add_argument("--mu", type=float, default=0.01, help="adaptation speed")
     p.add_argument("--taps-ms", type=float, default=32.0, help="length of the predictor in ms")
     p.add_argument("--guard-db", type=float, default=18.0,
                    help="voice guard: pause when the sound jumps up by this many dB (0 = off)")

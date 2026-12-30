@@ -163,7 +163,7 @@ class SimHeadset:
 def simulate(
     source: np.ndarray, fs: int = 48000, latency_ms: float = 20.0, *,
     decim: int = 24, block: int = 96, f_lo: float = 40.0, f_hi: float = 400.0,
-    taps: int = 64, mu: float = 0.05, leak: float = 1e-3, guard_db: float = 18.0,
+    taps: int = 64, mu: float = 0.01, leak: float = 1e-3, guard_db: float = 18.0,
     warmup_s: float = 5.0, calibration_noise: float = 0.002, seed: int = 0,
 ) -> dict:
     """Calibrate and run on `source`.  Returns reductions per band in dB."""

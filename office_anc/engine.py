@@ -159,10 +159,10 @@ class DuplexEngine:
     def measure_latency(self, level: float = 0.1, min_db: float = 16.0) -> tuple[float, float]:
         """Round trip of this stream in ms, and the confidence of the reading in dB.
 
-        Plays about 2.5 s of hiss; a faint pick-up is retried once, louder.
+        Plays about 2.5 s of hiss; a faint pick-up is retried, louder each time.
         """
         latency = psr = 0.0
-        for attempt_level in (level, min(0.5, 3 * level)):
+        for attempt_level in (level, min(0.5, 2.5 * level), min(0.5, 5 * level)):
             probe = LatencyProbe(self.cfg.fs, level=attempt_level)
             self.raw = probe.process
             try:

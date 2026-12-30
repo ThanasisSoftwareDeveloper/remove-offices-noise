@@ -93,9 +93,6 @@ class PathModel:
     offset: int
     taps: np.ndarray
 
-    def shifted(self, k: int) -> "PathModel":
-        return PathModel(max(0, self.offset + int(k)), self.taps)
-
     def delayed(self, d: float) -> "PathModel":
         """The same response `d` samples later; `d` may be fractional or negative."""
         whole = int(np.floor(d))
@@ -179,7 +176,8 @@ class PredictiveCanceller:
     system cannot start to howl.
     """
 
-    MAX_TRIM = 64
+    MAX_TRIM = 150  # timing steps either way
+    TRIM_MS = 0.1  # one timing step
 
     def __init__(
         self,
@@ -188,7 +186,7 @@ class PredictiveCanceller:
         *,
         fs_d: float = 2000.0,
         taps: int = 64,
-        mu: float = 0.05,
+        mu: float = 0.01,
         leak: float = 1e-3,
         gain: float = 1.0,
         max_out: float = 0.5,
@@ -218,7 +216,8 @@ class PredictiveCanceller:
                 self._fb = feedback
                 self._fb_rev = feedback.taps[::-1].copy()
 
-        need_x = max(self.L, loop.offset + self.MAX_TRIM + len(loop.taps))
+        reach = int(self.MAX_TRIM * self.TRIM_MS * 1e-3 * self.fs_d) + 24  # trim + fractional-delay taps
+        need_x = max(self.L, loop.offset + reach + len(loop.taps))
         self._xh = _History(need_x + 2048)
         self._xfh = _History(self.L + 2048)
         need_y = (self._fb.offset + len(self._fb.taps)) if self._fb else 1
@@ -249,14 +248,14 @@ class PredictiveCanceller:
     # -- configuration ------------------------------------------------------
 
     def _set_loop(self, loop: PathModel) -> None:
-        self._loop = loop
-        self._h_rev = loop.taps[::-1].copy()
+        # one assignment, so the audio thread never sees half an update
+        self._loop_now = (loop.taps[::-1].copy(), loop.offset)
 
     def set_trim(self, k: int) -> None:
-        """Assume `k` processing-rate samples more (+) or less (-) latency."""
+        """Assume `k` timing steps (0.1 ms each) more (+) or less (-) latency."""
         k = int(np.clip(k, -self.MAX_TRIM, self.MAX_TRIM))
         self.trim = k
-        self._set_loop(self._base_loop.shifted(k))
+        self._set_loop(self._base_loop.delayed(k * self.TRIM_MS * 1e-3 * self.fs_d))
 
     def reset(self) -> None:
         self.w[:] = 0.0
@@ -319,9 +318,10 @@ class PredictiveCanceller:
         self._xh.extend(x)
 
         # 2. reference as it will arrive at the ear through the loop
-        m, d = len(self._h_rev), self._loop.offset
+        h_rev, d = self._loop_now
+        m = len(h_rev)
         seg = self._xh.last(m + c - 1, skip=d)
-        self._xfh.extend(np.correlate(seg, self._h_rev, mode="valid"))
+        self._xfh.extend(np.correlate(seg, h_rev, mode="valid"))
 
         # 3. voice guard: a sudden, much louder signal is the wearer talking.
         #    Compare a 30 ms power envelope with a slowly rising background.
