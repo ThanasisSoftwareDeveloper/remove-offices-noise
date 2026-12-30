@@ -248,9 +248,13 @@ def test_masker_plays_noise_of_the_rooms_colour_at_the_set_level():
 
 def test_masker_follows_the_room_down_and_respects_its_ceiling():
     x = np.concatenate([_room(8.0, 1e-3), _room(10.0, 1e-4, seed=6)])
-    y = _mask(Masker(FS, level_db=20.0), x)
+    y = _mask(Masker(FS, level_db=20.0, release=3.0), x)
     loud, quiet = y[5 * FS : 8 * FS], y[15 * FS : 18 * FS]
     assert 15 < 20 * np.log10(rms(loud) / rms(quiet)) < 25
+
+    # by default it stays steady through quiet moments instead
+    y = _mask(Masker(FS, level_db=20.0), x)
+    assert 20 * np.log10(rms(y[5 * FS : 8 * FS]) / rms(y[15 * FS : 18 * FS])) < 4
 
     y = _mask(Masker(FS, level_db=40.0, ceiling_db=-30.0), _room(8.0, 1e-2))
     assert 20 * np.log10(rms(y[4 * FS :])) < -29.0

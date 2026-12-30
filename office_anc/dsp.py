@@ -650,8 +650,10 @@ class Masker:
     Where cancelling cannot reach (everything above a few hundred Hz), the
     music can still be made inaudible by hiding it: the microphone signal is
     analysed in half-octave bands, and a noise with the same long-term
-    spectrum is played, `level_db` louder than the room is at the microphone
-    and following how loud the room is from second to second.  Timing does
+    spectrum is played, `level_db` louder than the room is at the microphone.
+    It rises with the room within a second but sinks only slowly (`release`
+    seconds), so that it stays steady through the quiet moments of the music
+    instead of coming and going with it.  Timing does
     not matter here, so it works at any latency.
 
     Full sample rate, sample-in / sample-out like the other sessions.
@@ -661,7 +663,8 @@ class Masker:
 
     def __init__(self, fs: float, *, level_db: float = 26.0, tilt_db: float = -3.0,
                  f_lo: float = 125.0, f_hi: float = 8000.0, n_fft: int = 2048,
-                 ceiling_db: float = -26.0, guard_db: float = 15.0, seed: int = 0):
+                 ceiling_db: float = -26.0, guard_db: float = 15.0, release: float = 60.0,
+                 seed: int = 0):
         self.fs = float(fs)
         self.n = int(n_fft)
         self.hop = self.n // 2
@@ -690,7 +693,7 @@ class Masker:
         dt = self.hop / self.fs
         self._dt = dt
         self._a_shape, self._a_up, self._a_down, self._a_fade = (
-            1 - np.exp(-dt / tau) for tau in (8.0, 0.7, 3.0, 0.25))
+            1 - np.exp(-dt / tau) for tau in (8.0, 0.7, max(release, 0.1), 0.25))
         self.shape = np.zeros(n_bands)  # long-term power of the room per band
         self.env = 0.0  # short-term total power of the room
         self.out_power = 0.0

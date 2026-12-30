@@ -156,9 +156,10 @@ python -m office_anc mask
 
 The microphone signal is analysed in half-octave bands from 125 Hz to 8 kHz.
 The headphones play a noise with the same long-term spectrum as the room,
-a set number of dB louder than the room is at the microphone, and it follows
-the room up (in under a second) and down (in a few seconds). When the music
-stops, the noise sinks to a whisper.
+a set number of dB louder than the room is at the microphone. It follows the
+room up in under a second but sinks only slowly (`--release`, 60 seconds by
+default), so it stays steady through the quiet moments of the music. When the
+music stops for good, the noise fades to a whisper over a few minutes.
 
 - Timing does not matter here, so it runs through the Windows mixer: other
   programs keep playing on the headset, and no calibration is needed.

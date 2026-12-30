@@ -337,7 +337,7 @@ def cmd_mask(args: argparse.Namespace) -> int:
         cfg.fs,
         level_db=cfg.mask_level_db if args.level is None else args.level,
         tilt_db=cfg.mask_tilt_db if args.tilt is None else args.tilt,
-        ceiling_db=args.ceiling, guard_db=args.guard_db)
+        ceiling_db=args.ceiling, guard_db=args.guard_db, release=args.release)
     engine = DuplexEngine(stream, lambda x_d: 0.0 * x_d)
     engine.raw = masker.process
     live = sys.stdout.isatty()
@@ -453,6 +453,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="the noise never gets louder than this many dBFS (default -20)")
     p.add_argument("--guard-db", type=float, default=15.0,
                    help="ignore sound that jumps up by this many dB, such as your own voice (0 = off)")
+    p.add_argument("--release", type=float, default=60.0, metavar="SECONDS",
+                   help="how slowly the noise sinks when the room gets quieter (default 60; "
+                        "a few seconds makes it follow the music closely)")
     p.add_argument("--exclusive", action="store_true",
                    help="open the headset in exclusive mode (other programs go silent); not needed")
     p.add_argument("--seconds", type=float, default=0.0, help="stop by itself after this long")
